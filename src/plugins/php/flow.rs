@@ -824,6 +824,12 @@ impl Scope<'_, '_> {
                     })
                     .collect();
                 let mut metadata = json!({"arguments":arguments,"expression":clip_expr(self.unit.text(expr.start,expr.end)),"conditions":conditions,"resolution":call.resolution,"type_source":super::type_source(call.annotated),"candidates":call.candidates,"receiver_class":call.receiver_class,"receiver_expression":clip_expr(call.receiver_expression.clone()),"receiver_root_class":call.receiver_root_class,"member_name":member,"operation":"call","dispatcher":call.dispatcher,"unindexed_ancestor":call.unindexed_ancestor,"builtin":call.builtin.as_ref().map(|(name, _)| name)});
+                // Yii save/update/insert writes getDirtyAttributes() only. Without this
+                // the call looks like the whole in-memory row is persisted together.
+                if self.records_dirty(member, &call.receiver_class) {
+                    metadata["persist"] = json!("changed_only");
+                    metadata["compare"] = json!("strict");
+                }
                 if structured {
                     if let Some(open) = self.unit.pairs[expr.end - 1].filter(|o| *o < expr.end) {
                         metadata["callee"] = json!(clip_expr(self.unit.text(expr.start, open)));
@@ -1601,6 +1607,42 @@ impl Scope<'_, '_> {
         self.emit_effect(kind, site_kind, target, start, end, meta, conditions)
     }
 
+    /// Yii `save` / `update` / `insert` / `upsert` persist `getDirtyAttributes()` only.
+    /// `isValueDifferent` is strict: a PDO numeric `"100.00"` becomes float `100` after
+    /// `+ 0` and is written; a PHP float `95.5 + 0` is not. The row is not one snapshot.
+    fn records_dirty(&self, member: &str, receiver_class: &str) -> bool {
+        matches!(
+            member.to_ascii_lowercase().as_str(),
+            "save" | "insert" | "update" | "upsert"
+        ) && self.extends_active_record(receiver_class)
+    }
+
+    fn extends_active_record(&self, class: &str) -> bool {
+        const BASES: [&str; 2] = ["yii\\db\\ActiveRecord", "yii\\db\\BaseActiveRecord"];
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<String> = class_parts(class)
+            .into_iter()
+            .map(|part| erase(&part).to_owned())
+            .collect();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if BASES.iter().any(|base| name.eq_ignore_ascii_case(base)) {
+                return true;
+            }
+            if let Some(parent) = self
+                .project
+                .classes
+                .get(&name)
+                .and_then(|decl| decl.parent.as_deref())
+            {
+                pending.push(erase(parent).to_owned());
+            }
+        }
+        false
+    }
+
     /// `load($post)` / `save()` without a literal map → site per known model attribute.
     fn emit_known_attribute_writes(
         &mut self,
@@ -1655,7 +1697,7 @@ impl Scope<'_, '_> {
                 self.project
                     .lookup_property(erase(part), &field, &mut BTreeSet::new())
             });
-            let meta = json!({
+            let mut meta = json!({
                 "expression": format!("{field} via {member}"),
                 "conditions": conditions,
                 "member_name": field,
@@ -1667,6 +1709,10 @@ impl Scope<'_, '_> {
                 "call_expression": self.unit.text(call.start, call.end),
                 "mass_load": true,
             });
+            if write && self.records_dirty(member, receiver_class) {
+                meta["persist"] = json!("changed_only");
+                meta["compare"] = json!("strict");
+            }
             let (edge_kind, site_kind) = if write {
                 (
                     if target.is_some() {
@@ -2403,6 +2449,13 @@ impl Scope<'_, '_> {
                     revision: 0,
                 },
             );
+            if let Some(site) = self.project.nodes.get_mut(&id) {
+                for key in ["persist", "compare"] {
+                    if let Some(value) = metadata.get(key).filter(|value| value.is_string()) {
+                        site.metadata[key] = value.clone();
+                    }
+                }
+            }
             if metadata["undeclared"] == true {
                 if let Some(site) = self.project.nodes.get_mut(&id) {
                     site.metadata["undeclared"] = json!(true);

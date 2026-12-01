@@ -321,13 +321,78 @@ class Wallet extends ActiveRecord {
         }),
         "insert → known attrs"
     );
+    let save_write = g
+        .edges
+        .iter()
+        .find(|e| {
+            e.kind == "writes"
+                && e.to.as_deref() == Some("property:common\\models\\Wallet::$amount")
+                && e.metadata["framework_evidence"] == "save"
+        })
+        .expect("save write");
+    assert_eq!(
+        save_write.metadata["persist"], "changed_only",
+        "save does not persist the whole in-memory snapshot"
+    );
+    assert_eq!(save_write.metadata["compare"], "strict");
+    let save_site = g
+        .nodes
+        .iter()
+        .find(|n| n.id == save_write.from)
+        .expect("save write site");
+    assert_eq!(save_site.metadata["persist"], "changed_only");
+    assert_eq!(save_site.metadata["compare"], "strict");
+    let save_call = g
+        .nodes
+        .iter()
+        .find(|n| {
+            n.kind == "call_site"
+                && n.metadata["member_name"] == "save"
+                && n.metadata["receiver_class"] == "common\\models\\Wallet"
+        })
+        .expect("save() call");
+    assert_eq!(save_call.metadata["persist"], "changed_only");
+    assert_eq!(save_call.metadata["compare"], "strict");
     assert!(
         g.edges.iter().any(|e| {
             e.kind == "reads"
                 && e.to.as_deref() == Some("property:common\\models\\Wallet::$amount")
                 && e.metadata["framework_evidence"] == "delete"
+                && e.metadata.get("persist").is_none()
         }),
         "delete → known attr reads"
+    );
+}
+
+#[test]
+fn plain_save_is_not_an_active_record_dirty_update() {
+    let g = analyze(&[
+        ("vendor/yiisoft/yii2/db/ActiveRecord.php", AR),
+        (
+            "common/models/FileBox.php",
+            r#"<?php
+namespace common\models;
+class FileBox {
+  public $path;
+  public function save() { return true; }
+  public function keep() { return $this->save(); }
+}
+"#,
+        ),
+    ]);
+    let call = g
+        .nodes
+        .iter()
+        .find(|n| n.kind == "call_site" && n.metadata["member_name"] == "save")
+        .expect("save() call");
+    assert!(
+        call.metadata.get("persist").is_none(),
+        "{:?}",
+        call.metadata
+    );
+    assert!(
+        g.edges.iter().all(|e| e.metadata.get("persist").is_none()),
+        "a non-AR save() does not mean a dirty UPDATE"
     );
 }
 
