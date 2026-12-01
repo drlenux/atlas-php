@@ -1,7 +1,10 @@
-# Consumer runtime: Atlas MCP/app + official PostgreSQL (stock image only).
+# Consumer runtime: Atlas MCP/app, PostgreSQL 17 + pgvector, optional Ollama.
+# `docker compose up -d atlas` starts the app and the database.
+# Markdown embeddings also need `docker compose up -d ollama` and ollama.enabled in .atlas/setup.yaml.
+# A volume created from stock postgres:17 has no vector extension: recreate atlas-postgres.
 services:
   atlas-db:
-    image: ${ATLAS_DB_IMAGE:-postgres:17-bookworm}
+    image: ${ATLAS_DB_IMAGE:-pgvector/pgvector:pg17}
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${ATLAS_POSTGRES_DB:-atlas}
@@ -49,6 +52,7 @@ services:
       ATLAS_INDEX_WORKERS: ${ATLAS_INDEX_WORKERS:-0}
       ATLAS_MEMORY_LIMIT_MB: ${ATLAS_MEMORY_LIMIT_MB:-4096}
       ATLAS_ALLOWED_ORIGINS: '${ATLAS_ALLOWED_ORIGINS:-["http://localhost:${ATLAS_HOST_PORT:-8080}","http://127.0.0.1:${ATLAS_HOST_PORT:-8080}"]}'
+      ATLAS_OLLAMA_URL: ${ATLAS_OLLAMA_URL:-http://ollama:11434}
     volumes:
       - type: bind
         source: ${ATLAS_HOST_PROJECT_ROOT:-.}
@@ -68,5 +72,14 @@ services:
     mem_limit: ${ATLAS_MEMORY_LIMIT_MB:-4096}m
     stop_grace_period: 30s
 
+  # Not a dependency of atlas: `up atlas` does not pull this image.
+  ollama:
+    image: ${ATLAS_OLLAMA_IMAGE:-ollama/ollama:latest}
+    restart: unless-stopped
+    volumes:
+      - atlas-ollama:/root/.ollama
+    mem_limit: ${ATLAS_OLLAMA_MEMORY_LIMIT_MB:-4096}m
+
 volumes:
   atlas-postgres:
+  atlas-ollama:

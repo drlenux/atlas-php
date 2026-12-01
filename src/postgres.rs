@@ -1,6 +1,7 @@
 //! Minimal synchronous libpq adapter. Every dynamic value is passed as a parameter.
 use crate::{domain::*, repository::Repository};
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::ptr::{self, NonNull};
 
@@ -83,6 +84,7 @@ impl PostgresRepository {
             include_str!("../migrations/001_atlas.sql"),
             include_str!("../migrations/002_atlas_meta.sql"),
             include_str!("../migrations/003_atlas_source_files.sql"),
+            include_str!("../migrations/004_atlas_docs.sql"),
         ] {
             if let Err(error) = self.execute_static(migration) {
                 let _ = self.execute_static("ROLLBACK");
@@ -506,9 +508,119 @@ impl Repository for PostgresRepository {
             .filter_map(|row| row.into_iter().next().flatten())
             .collect())
     }
+    fn doc_files(&mut self) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .query("SELECT path, content_hash FROM atlas_doc_files", &[])?
+            .into_iter()
+            .filter_map(|row| match row.as_slice() {
+                [Some(path), Some(hash)] => Some((path.clone(), hash.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+    fn replace_doc_file(
+        &mut self,
+        path: &str,
+        hash: &str,
+        chunks: &[crate::docs::DocChunk],
+    ) -> Result<()> {
+        self.begin()?;
+        let stored = (|| -> Result<()> {
+            self.query("DELETE FROM atlas_doc_chunks WHERE path=$1", &[path])?;
+            self.query(
+                "INSERT INTO atlas_doc_files(path, content_hash) VALUES ($1,$2) ON CONFLICT(path) DO UPDATE SET content_hash=EXCLUDED.content_hash",
+                &[path, hash],
+            )?;
+            for chunk in chunks {
+                let vector =
+                    crate::docs::vector_literal(&chunk.embedding).map_err(AtlasError::invalid)?;
+                let line = chunk.start_line.to_string();
+                self.query(
+                    "INSERT INTO atlas_doc_chunks(id, path, start_line, content, embedding) VALUES ($1,$2,$3::integer,$4,$5::vector)",
+                    &[&chunk.id, path, &line, &chunk.content, &vector],
+                )?;
+            }
+            Ok(())
+        })();
+        match stored {
+            Ok(()) => self.commit(),
+            Err(error) => {
+                let _ = self.rollback();
+                Err(error)
+            }
+        }
+    }
+    fn delete_doc_files(&mut self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.begin()?;
+        let deleted = (|| -> Result<()> {
+            for path in paths {
+                self.query("DELETE FROM atlas_doc_files WHERE path=$1", &[path])?;
+            }
+            Ok(())
+        })();
+        match deleted {
+            Ok(()) => self.commit(),
+            Err(error) => {
+                let _ = self.rollback();
+                Err(error)
+            }
+        }
+    }
+    fn search_docs(
+        &mut self,
+        embedding: &[f32],
+        limit: usize,
+        path_prefix: Option<&str>,
+        include_vendor: bool,
+    ) -> Result<Vec<crate::docs::DocHit>> {
+        let vector = crate::docs::vector_literal(embedding).map_err(AtlasError::invalid)?;
+        let limit = limit.clamp(1, 20).to_string();
+        let prefix = path_prefix.unwrap_or("");
+        let vendor = if include_vendor { "1" } else { "0" };
+        Ok(self
+            .query(
+                "SELECT path, start_line::text, content, (embedding <=> $1::vector)::text FROM atlas_doc_chunks WHERE ($3 = '' OR path = $3 OR path LIKE $3 || '/%') AND ($4 = '1' OR (path <> 'vendor' AND path NOT LIKE 'vendor/%')) ORDER BY embedding <=> $1::vector LIMIT $2::integer",
+                &[&vector, &limit, prefix, vendor],
+            )?
+            .into_iter()
+            .filter_map(|row| match row.as_slice() {
+                [Some(path), Some(line), Some(content), Some(distance)] => {
+                    Some(crate::docs::DocHit {
+                        path: path.clone(),
+                        start_line: line.parse().unwrap_or(0),
+                        content: content.clone(),
+                        distance: distance.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect())
+    }
+    fn doc_stats(&mut self) -> Result<(u64, u64)> {
+        let rows = self.query(
+            "SELECT (SELECT count(*) FROM atlas_doc_files)::text, (SELECT count(*) FROM atlas_doc_chunks)::text",
+            &[],
+        )?;
+        let files = rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|cell| cell.as_deref())
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0);
+        let chunks = rows
+            .first()
+            .and_then(|row| row.get(1))
+            .and_then(|cell| cell.as_deref())
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0);
+        Ok((files, chunks))
+    }
     fn reset(&mut self) -> Result<()> {
         self.execute_static(
-            "TRUNCATE atlas_edges, atlas_nodes, atlas_corrections, atlas_diagnostics, atlas_deliveries, atlas_meta, atlas_source_files",
+            "TRUNCATE atlas_edges, atlas_nodes, atlas_corrections, atlas_diagnostics, atlas_deliveries, atlas_meta, atlas_source_files, atlas_doc_chunks, atlas_doc_files",
         )
     }
     fn put_delivery(&mut self, d: &Delivery) -> Result<()> {

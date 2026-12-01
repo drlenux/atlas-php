@@ -346,3 +346,30 @@ fn name_only_callers_are_omitted_unless_the_setup_lists_something_else() {
         "no setup file"
     );
 }
+
+#[test]
+fn markdown_embeddings_stay_off_until_setup_enables_ollama() {
+    let config = Config::from_map(&settings()).unwrap();
+    assert!(!config.ollama_enabled);
+    assert_eq!(config.ollama_model, "nomic-embed-text");
+    let enabled = Config::from_map(&project_with_setup(
+        "version: 1\nollama:\n  enabled: true\n  model: nomic-embed-text\n",
+    ))
+    .unwrap();
+    assert!(enabled.ollama_enabled);
+    assert_eq!(enabled.ollama_model, "nomic-embed-text");
+    let error = Config::from_map(&project_with_setup(
+        "version: 1\nollama:\n  enabled: true\n  model: \" \"\n",
+    ))
+    .unwrap_err();
+    assert!(error.contains("ollama.model"), "{error}");
+    let error = Config::from_map(&project_with_setup(
+        "version: 1\nollama:\n  enabled: true\n  extra: 1\n",
+    ))
+    .unwrap_err();
+    assert!(error.contains("extra"), "{error}");
+    let mut values = project_with_setup("version: 1\nollama:\n  enabled: true\n");
+    values.insert("ATLAS_OLLAMA_URL".into(), "https://ollama:11434".into());
+    let error = Config::from_map(&values).unwrap_err();
+    assert!(error.contains("ATLAS_OLLAMA_URL"), "{error}");
+}

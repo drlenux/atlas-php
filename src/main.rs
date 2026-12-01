@@ -52,9 +52,10 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if mode == "index" {
-        let report = IndexCoordinator::new(config)
+        let report = IndexCoordinator::new(config.clone())
             .with_log(log)
             .index(&mut service)?;
+        refresh_docs(&mut service, &config)?;
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
@@ -81,6 +82,9 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         log: log.clone(),
         mcp_hook: config.mcp_hook.clone(),
         omit_resolutions: config.omit_resolutions.clone(),
+        ollama_enabled: config.ollama_enabled,
+        ollama_url: config.ollama_url.clone(),
+        ollama_model: config.ollama_model.clone(),
     };
     if mode == "stdio" {
         return stdio(&mut service, &http_config);
@@ -193,8 +197,10 @@ fn spawn_watcher(
             }
         }
         let started = Instant::now();
+        let mut next_docs = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             // A panic in analysis or publication fails this pass; the watcher thread survives.
+            let mut indexed_now = false;
             let attempt = panic_guard::run(|| -> Result<(), String> {
                 let Some(signature) = panic_guard::lock(&latest).clone() else {
                     return Ok(());
@@ -215,6 +221,7 @@ fn spawn_watcher(
                     };
                     let mut service = panic_guard::lock(&service);
                     let report = coordinator.publish(&mut service, prepared)?;
+                    indexed_now = true;
                     drop(service);
                     let files = coordinator.published_files().cloned();
                     if let Some(files) = &files {
@@ -243,10 +250,84 @@ fn spawn_watcher(
                 }
                 eprintln!("indexing: {error}");
                 debounce.retry_after(started.elapsed().as_millis() as u64);
+            } else if config.ollama_enabled
+                && progress.snapshot().state != "running"
+                && (indexed_now || Instant::now() >= next_docs)
+            {
+                next_docs = Instant::now() + Duration::from_secs(30);
+                refresh_docs_shared(&service, &config);
             }
             thread::sleep(Duration::from_millis(config.poll_ms));
         }
     });
+}
+
+fn refresh_docs(service: &mut AtlasService, config: &Config) -> Result<(), String> {
+    if !config.ollama_enabled {
+        return Ok(());
+    }
+    let embedder =
+        code_atlas::docs::OllamaEmbedder::parse(&config.ollama_url, &config.ollama_model)?;
+    let stored = service
+        .document_hashes()
+        .map_err(|error| error.to_string())?;
+    let update = code_atlas::docs::index_markdown(&config.project_root, &stored, &embedder)?;
+    service
+        .store_documents(&update.files, &update.remove)
+        .map_err(|error| error.to_string())?;
+    if update.report.embedded_files > 0 || update.report.removed > 0 {
+        eprintln!(
+            "docs: {} files, {} embedded, {} chunks, {} removed",
+            update.report.files,
+            update.report.embedded_files,
+            update.report.embedded_chunks,
+            update.report.removed
+        );
+    }
+    Ok(())
+}
+
+/// Walk and embed outside the indexer lock; only the hash read and the write take it.
+fn refresh_docs_shared(service: &Arc<Mutex<AtlasService>>, config: &Config) {
+    let embedder =
+        match code_atlas::docs::OllamaEmbedder::parse(&config.ollama_url, &config.ollama_model) {
+            Ok(embedder) => embedder,
+            Err(error) => {
+                eprintln!("docs: {error}");
+                return;
+            }
+        };
+    let stored = {
+        let mut service = panic_guard::lock(service);
+        match service.document_hashes() {
+            Ok(stored) => stored,
+            Err(error) => {
+                eprintln!("docs: {error}");
+                return;
+            }
+        }
+    };
+    let update = match code_atlas::docs::index_markdown(&config.project_root, &stored, &embedder) {
+        Ok(update) => update,
+        Err(error) => {
+            eprintln!("docs: {error}");
+            return;
+        }
+    };
+    let mut service = panic_guard::lock(service);
+    if let Err(error) = service.store_documents(&update.files, &update.remove) {
+        eprintln!("docs: {error}");
+        return;
+    }
+    if update.report.embedded_files > 0 || update.report.removed > 0 {
+        eprintln!(
+            "docs: {} files, {} embedded, {} chunks, {} removed",
+            update.report.files,
+            update.report.embedded_files,
+            update.report.embedded_chunks,
+            update.report.removed
+        );
+    }
 }
 
 fn spawn_observer(

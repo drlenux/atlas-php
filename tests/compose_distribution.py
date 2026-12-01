@@ -116,7 +116,10 @@ volumes:
         atlas = model["services"]["atlas"]
         self.assertEqual(atlas["image"], "drlenux/memory-tools:0.3.6")
         self.assertEqual(model["services"]["atlas-db"]["image"],
-                         "postgres:17-bookworm")
+                         "pgvector/pgvector:pg17")
+        self.assertEqual(model["services"]["ollama"]["image"], "ollama/ollama:latest")
+        self.assertEqual(model["services"]["atlas"]["environment"]["ATLAS_OLLAMA_URL"],
+                         "http://ollama:11434")
         self.assertNotIn("build", atlas)
 
     def test_explicit_database_overrides_are_consistent(self):

@@ -2,9 +2,11 @@
 
 Code Atlas строит карту PHP/Yii2-проекта: какие классы и методы существуют, кто кого вызывает, откуда читаются данные, куда они записываются и при каких условиях выполняются операции. Агент получает эту информацию через MCP, разработчик просматривает граф, проверяет исправления и смотрит аналитику в браузере.
 
-Анализаторы написаны на Rust и встроены в приложение. Исходники исследуемого проекта читаются как текст: PHP CLI, Composer, автозагрузчик и запуск приложения для анализа не нужны. Поставка — образ MCP/приложения (`ATLAS_IMAGE`) и отдельный сервис на официальном PostgreSQL (`ATLAS_DB_IMAGE`, по умолчанию `postgres:17-bookworm`). pgvector не нужен.
+Анализаторы написаны на Rust и встроены в приложение. Исходники исследуемого проекта читаются как текст: PHP CLI, Composer, автозагрузчик и запуск приложения для анализа не нужны. Поставка — образ MCP/приложения (`ATLAS_IMAGE`) и отдельный сервис PostgreSQL 17 с pgvector (`ATLAS_DB_IMAGE`, по умолчанию `pgvector/pgvector:pg17`). Индекс Markdown, включая `vendor`, включается в `.atlas/setup.yaml` (`ollama.enabled`) и требует сервис Ollama.
 
 Подробное объяснение всего пути — от чтения файлов до ответа агенту — находится в [How works.md](How%20works.md).
+
+Агент, который ставит Atlas в проект, сначала открывает [docs/install-llm.md](docs/install-llm.md) и делает установку по этому файлу: вопросы, куда писать `.env`, `setup.yaml`, Compose и MCP, и команды запуска заданы там.
 
 ## Что умеет текущая версия
 
@@ -12,7 +14,7 @@ Code Atlas строит карту PHP/Yii2-проекта: какие клас�
 - Выводит типы из PHP-кода, PHPDoc, возвратов функций и статически понятных механизмов Yii2. Различает установленную цель, аннотацию, кандидатов и неизвестную цель.
 - Извлекает raw SQL из `createCommand` / `findBySql` / `prepare` в PHP (`sql_site`, таблицы/колонки, `sql_reads`/`sql_writes`); AR `tableName()` → `maps_table`; при `languages: […, pgsql]` индексирует `.sql`/`.pgsql` (DDL schema/table/column/view/function/index).
 - Дополняет PHP-граф сведениями о компонентах Yii2, behaviors, magic properties, ActiveRecord/ActiveQuery, конфигурационных ключах, представлениях, URL, очередях и событиях — в пределах поддержанного статического разбора.
-- Предоставляет семь MCP-инструментов: поиск сущностей, контекст, структуру класса/метода, текстовый поиск, чтение строк, исправление знаний и пакет запросов.
+- Предоставляет MCP-инструменты: поиск сущностей, контекст, структуру класса/метода, текстовый поиск, чтение строк, векторный поиск Markdown, исправление знаний и пакет запросов.
 - Следит за изменениями файлов, выполняет инкрементальные обновления и показывает состояние индексации. Полный проход доступен вручную.
 - Сохраняет исправления агента отдельно от результатов анализа, поддерживает проверку разработчиком и три уровня доверия.
 - Показывает в веб-интерфейсе поиск и связи кода, очередь проверки и статистику выдачи графа через MCP.
@@ -21,10 +23,12 @@ Code Atlas строит карту PHP/Yii2-проекта: какие клас�
 
 ## Быстрый запуск в проекте
 
+Установку выполняет агент по [docs/install-llm.md](docs/install-llm.md). Ниже тот же порядок для человека.
+
 Нужны Docker с Compose, доступный образ Atlas и каталог исследуемого проекта. Сборка образа описана ниже; наличие примера тега в репозитории не подтверждает его публикацию в реестре.
 
 1. Добавьте сервис и volume из [examples/compose.atlas.yml](examples/compose.atlas.yml) в Compose исследуемого проекта. Для отдельного запуска можно использовать [docker-compose.yml](docker-compose.yml) этого репозитория, указав `ATLAS_HOST_PROJECT_ROOT`.
-2. Возьмите [.env.example](.env.example) за основу. Задайте `ATLAS_IMAGE` (опционально `ATLAS_DB_IMAGE=postgres:17-bookworm`), заполните `ATLAS_POSTGRES_PASSWORD` и два **разных** токена: `ATLAS_AGENT_TOKEN` и `ATLAS_REVIEW_TOKEN`. Для каждого секрета можно отдельно выполнить `openssl rand -hex 32`.
+2. Возьмите [.env.example](.env.example) за основу. Задайте `ATLAS_IMAGE` (опционально `ATLAS_DB_IMAGE=pgvector/pgvector:pg17`), заполните `ATLAS_POSTGRES_PASSWORD` и два **разных** токена: `ATLAS_AGENT_TOKEN` и `ATLAS_REVIEW_TOKEN`. Для каждого секрета можно отдельно выполнить `openssl rand -hex 32`.
 3. Создайте в исследуемом проекте `.atlas/setup.yaml` по [examples/setup.yaml](examples/setup.yaml). Проверьте каталоги, исключения, версию PHP и список приложений `areas` под свой проект. В шаблоне есть примерные исключения и приложения; их следует адаптировать.
 4. Запустите сервисы из каталога Compose-файла:
 
@@ -102,7 +106,7 @@ areas:
 | Переменная | Назначение |
 | --- | --- |
 | `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.3.6`. |
-| `ATLAS_DB_IMAGE` | Официальный PostgreSQL. Compose без ENV выбирает `postgres:17-bookworm`. |
+| `ATLAS_DB_IMAGE` | PostgreSQL 17 с pgvector. Compose без ENV выбирает `pgvector/pgvector:pg17`. |
 | `ATLAS_POSTGRES_DB`, `ATLAS_POSTGRES_USER`, `ATLAS_POSTGRES_PASSWORD` | Настройки БД в Compose: `atlas`, `atlas`, обязательный пароль. Передаются также как `POSTGRES_*` и `PG*`. |
 | `ATLAS_HOST_PROJECT_ROOT`, `ATLAS_HOST_PORT` | Настройки Compose: каталог хоста (`.`) и порт (`8080`). |
 | `ATLAS_DATABASE_URL` | Подключение приложения к `atlas-db`: URI или libpq conninfo. В Compose по умолчанию `host=atlas-db connect_timeout=5`; `PGUSER`/`PGPASSWORD`/`PGDATABASE` задаются рядом. |
@@ -156,8 +160,9 @@ MCP-Protocol-Version: 2025-11-25
 | `atlas_outline` | Посмотреть структуру и прямые вызовы | `entity_id`; `sections`, `area`, `include_tests`. Например `sections: ["called_by"]`. |
 | `atlas_grep` | Искать текст в текущих исходниках | `query`; `regex`, `case_sensitive`, `word`, `path_prefix`, `path_glob`, `include_vendor`, `output`, `context`, `limit` 1..200, `cursor`, `area`, `include_tests`. |
 | `atlas_read` | Прочитать текущие строки исходника | `entity_id` или `path` со `start_line/end_line` либо `around_line/context`; до 400 строк. |
+| `atlas_docs` | Вопрос, на который отвечает Markdown проекта (README, спецификация) | `query` — текст вопроса; `path_prefix` — папка; `include_vendor` — Markdown из `vendor/` (по умолчанию выключен, обязателен если `path_prefix` внутри vendor); `limit` 1..20. Ответ: `# docs hits=N files=F chunks=C`, затем фрагмент и cosine distance от ближайшего. Продолжение — `atlas_read` с `path` и `around_line`. PHP-символы, вызовы и SQL остаются на `atlas_search`, `atlas_outline`, `atlas_grep`. |
 | `atlas_correct` | Исправить существующее знание | `kind: node/edge`, `id`, `expected_revision`, `patch`, `reason`. |
-| `atlas_batch` | Выполнить 1..10 запросов одним обращением | `calls: [{tool, arguments}]`; разрешены пять инструментов чтения, без correct и вложенного batch. |
+| `atlas_batch` | Выполнить 1..10 запросов одним обращением | `calls: [{tool, arguments}]`; разрешены инструменты чтения, включая `atlas_docs`, без correct и вложенного batch. |
 
 Результат инструмента — компактный текст в MCP `content`, а не JSON-сериализация графа. В начале указывается состояние индекса (`# index`), далее строки с путями, номерами строк, ID и ревизиями. HTTP API веба возвращает JSON.
 

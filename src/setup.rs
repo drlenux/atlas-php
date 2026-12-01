@@ -53,6 +53,18 @@ pub struct SetupFile {
     /// Prefix → folders of an application (label, Yii context, namespace-less names).
     #[serde(default)]
     pub areas: BTreeMap<String, AreaSection>,
+    /// Markdown embeddings. Off unless `enabled` is true. The Ollama URL stays in the environment.
+    #[serde(default)]
+    pub ollama: OllamaSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OllamaSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 768-dimensional embedding model. Default `nomic-embed-text`.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

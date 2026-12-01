@@ -42,6 +42,38 @@ pub trait Repository: Send {
         let _ = (upsert, remove);
         Ok(())
     }
+    /// Markdown file hashes (`path → MD5`). Empty when the document index is unused.
+    fn doc_files(&mut self) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+    /// Replace one markdown file's chunks. The default store has no document index.
+    fn replace_doc_file(
+        &mut self,
+        path: &str,
+        hash: &str,
+        chunks: &[crate::docs::DocChunk],
+    ) -> Result<()> {
+        let _ = (path, hash, chunks);
+        Err(AtlasError::storage("document index is unavailable"))
+    }
+    fn delete_doc_files(&mut self, paths: &[String]) -> Result<()> {
+        let _ = paths;
+        Err(AtlasError::storage("document index is unavailable"))
+    }
+    fn search_docs(
+        &mut self,
+        embedding: &[f32],
+        limit: usize,
+        path_prefix: Option<&str>,
+        include_vendor: bool,
+    ) -> Result<Vec<crate::docs::DocHit>> {
+        let _ = (embedding, limit, path_prefix, include_vendor);
+        Err(AtlasError::storage("document index is unavailable"))
+    }
+    /// `(markdown files, chunks)` stored for vector search.
+    fn doc_stats(&mut self) -> Result<(u64, u64)> {
+        Ok((0, 0))
+    }
     /// Removes every stored atlas fact: graph, diagnostics, corrections, deliveries, meta.
     fn reset(&mut self) -> Result<()>;
     /// Which of `ids` are stored nodes (one round trip for a partial publication).

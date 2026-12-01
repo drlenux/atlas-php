@@ -166,7 +166,8 @@ fn analyze_files(
     options
         .progress
         .set_workers(workers.min(functions.len().max(1)));
-    let base_nodes = std::mem::take(&mut project.nodes);
+    let mut base_nodes = std::mem::take(&mut project.nodes);
+    stamp_db_connections(&project, &mut base_nodes);
     let base_edges = std::mem::take(&mut project.edges);
     let relation_edge_count = base_edges.len();
     // Pass 1: body returns in pressure-sized batches (never abort on memory).
@@ -303,6 +304,27 @@ fn analyze_files(
         crate::analyzer::sync_occurrence_resolution(&mut graph);
     }
     Ok(graph)
+}
+
+/// `getDb()` returning `Yii::$app->db2` stamps `connection` on the class node.
+fn stamp_db_connections(project: &Project<'_>, nodes: &mut BTreeMap<String, Node>) {
+    for class in project.classes.values() {
+        let Some(method_id) = class.methods.get("getdb") else {
+            continue;
+        };
+        let Some(function) = project.functions.get(method_id) else {
+            continue;
+        };
+        let Some((start, end)) = function.body else {
+            continue;
+        };
+        let Some(name) = flow::connection_in_body(&project.units[function.unit], start, end) else {
+            continue;
+        };
+        if let Some(node) = nodes.get_mut(&class.id) {
+            node.metadata["connection"] = json!(name);
+        }
+    }
 }
 
 fn flush_occurrences(

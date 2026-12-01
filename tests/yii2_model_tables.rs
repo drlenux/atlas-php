@@ -114,6 +114,91 @@ class UserBonus extends ActiveRecord {
 }
 
 #[test]
+fn get_db_names_the_connection_on_the_class_and_the_sql_site() {
+    let g = analyze(&[
+        ("vendor/yiisoft/yii2/db/ActiveRecord.php", AR_WITH_SQL),
+        (
+            "common/models/Wallet.php",
+            r#"<?php
+namespace common\models;
+use yii\db\ActiveRecord;
+class Wallet extends ActiveRecord {
+  public static function getDb() {
+    return Yii::$app->db2;
+  }
+  public function debit($amount, $id) {
+    return static::getDb()->createCommand(
+      'UPDATE wallet SET amount = amount - :amount WHERE id = :id',
+      [':amount' => $amount, ':id' => $id]
+    )->execute();
+  }
+  public function onMaster($id) {
+    return Yii::$app->db->createCommand(
+      'DELETE FROM wallet WHERE id = :id',
+      [':id' => $id]
+    )->execute();
+  }
+}
+class Ledger extends Wallet {
+  public function touch($id) {
+    return static::getDb()->createCommand(
+      'UPDATE ledger SET id = :id',
+      [':id' => $id]
+    )->execute();
+  }
+}
+"#,
+        ),
+    ]);
+    let wallet = g
+        .nodes
+        .iter()
+        .find(|n| n.id == "class:common\\models\\Wallet")
+        .expect("Wallet");
+    assert_eq!(wallet.metadata["connection"], "db2");
+    let ledger = g
+        .nodes
+        .iter()
+        .find(|n| n.id == "class:common\\models\\Ledger")
+        .expect("Ledger");
+    assert!(
+        ledger.metadata.get("connection").is_none(),
+        "the child does not declare getDb: {:?}",
+        ledger.metadata
+    );
+    let update = sql_site(&g, "UPDATE wallet");
+    assert_eq!(update.metadata["connection"], "db2");
+    let delete = sql_site(&g, "DELETE FROM wallet");
+    assert_eq!(delete.metadata["connection"], "db");
+    let child = sql_site(&g, "UPDATE ledger");
+    assert_eq!(
+        child.metadata["connection"], "db2",
+        "static::getDb() on a child uses the ancestor connection"
+    );
+}
+
+fn sql_site<'a>(g: &'a GraphSnapshot, snippet: &str) -> &'a code_atlas::domain::Node {
+    g.nodes
+        .iter()
+        .find(|n| {
+            n.kind == "sql_site"
+                && n.metadata["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains(snippet))
+        })
+        .unwrap_or_else(|| panic!("no sql_site containing {snippet}"))
+}
+
+const AR_WITH_SQL: &str = r#"<?php
+namespace yii\db;
+class ActiveRecord {
+  public static function tableName() { return ''; }
+  public static function getDb() { return null; }
+  public static function findBySql($sql, $params = []) { return null; }
+}
+"#;
+
+#[test]
 fn rules_and_behaviors_declare_undeclared_columns() {
     let g = analyze(&[
         (

@@ -283,6 +283,10 @@ fn save_insert_delete_touch_known_attrs() {
     let g = analyze(&[
         ("vendor/yiisoft/yii2/db/ActiveRecord.php", AR),
         (
+            "schema.sql",
+            "CREATE TABLE wallet (id int, amount numeric(8,2), status text);\n",
+        ),
+        (
             "common/models/Wallet.php",
             r#"<?php
 namespace common\models;
@@ -342,6 +346,14 @@ class Wallet extends ActiveRecord {
         .expect("save write site");
     assert_eq!(save_site.metadata["persist"], "changed_only");
     assert_eq!(save_site.metadata["compare"], "strict");
+    assert_eq!(save_write.metadata["column_type"], "numeric(8,2)");
+    assert_eq!(save_site.metadata["column_type"], "numeric(8,2)");
+    let amount = g
+        .nodes
+        .iter()
+        .find(|n| n.id == "property:common\\models\\Wallet::$amount")
+        .expect("amount property");
+    assert_eq!(amount.metadata["column_type"], "numeric(8,2)");
     let save_call = g
         .nodes
         .iter()

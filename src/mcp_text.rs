@@ -430,6 +430,15 @@ fn caller_line(node: &CallerNode) -> String {
 /// Conditions per callers-tree line (innermost first kept).
 const TREE_CONDITIONS: usize = 2;
 
+/// One condition as shown on a node line: whitespace collapsed, then clipped.
+fn condition_text(condition: &Value) -> String {
+    let text = match condition.as_str() {
+        Some(text) => collapse(text),
+        None => compact(condition),
+    };
+    short(&text)
+}
+
 /// Long call expressions keep their first 100 characters.
 fn short(text: &str) -> String {
     if text.chars().count() > 100 {
@@ -716,15 +725,14 @@ fn push_metadata(line: &mut String, metadata: &Value, skip: &dyn Fn(&str, &Value
         .filter(|v| !skip("conditions", v))
         .and_then(Value::as_array)
     {
-        for condition in conditions {
-            match condition.as_str() {
-                Some(c) => {
-                    let _ = write!(line, " if({})", collapse(c));
-                }
-                None => {
-                    let _ = write!(line, " if({})", compact(condition));
-                }
-            }
+        // Same bound as the callers tree: the innermost guards, each clipped.
+        let texts: Vec<String> = conditions.iter().map(condition_text).collect();
+        let hidden = texts.len().saturating_sub(TREE_CONDITIONS);
+        if hidden > 0 {
+            line.push_str(" …");
+        }
+        for condition in &texts[hidden..] {
+            let _ = write!(line, " if({condition})");
         }
     }
     let mut keys: Vec<&String> = fields.keys().collect();
@@ -912,6 +920,21 @@ mod tests {
             node_line(&node),
             "common/models/BonusCod.php:399: call_site Freespin::createFreeSpin( $user->uid, $currency ) \
              receiver_class=common\\models\\Freespin | id=call_site:m:1 rev=2"
+        );
+    }
+
+    #[test]
+    fn node_line_keeps_two_innermost_conditions_and_clips_them() {
+        let mut node = call_site();
+        let long = format!("$a->{}", "veryLongName".repeat(20));
+        node.metadata["conditions"] = json!(["$outer", "$middle", long]);
+        let line = node_line(&node);
+        assert!(line.contains(" … "), "{line}");
+        assert!(!line.contains("if($outer)"), "{line}");
+        assert!(line.contains("if($middle)"), "{line}");
+        assert!(
+            !line.contains(&"veryLongName".repeat(8)),
+            "long condition clipped: {line}"
         );
     }
 

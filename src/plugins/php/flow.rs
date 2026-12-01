@@ -279,7 +279,7 @@ impl Scope<'_, '_> {
                         return Err("if condition requires parentheses".into());
                     }
                     let close = self.unit.pairs[next + 1].unwrap();
-                    let condition = self.unit.text(next + 2, close);
+                    let condition = self.condition_source(next + 2, close);
                     let keyword = if self.unit.is(next, "elseif")
                         || (self.unit.is(next, "else") && self.unit.is(next + 1, "if"))
                     {
@@ -958,7 +958,7 @@ impl Scope<'_, '_> {
                 else_branch,
             } => {
                 self.walk_expr(condition, env, conditions, true)?;
-                let cond_text = self.unit.text(condition.start, condition.end);
+                let cond_text = self.condition_source(condition.start, condition.end);
                 if let Some(then_branch) = then_branch {
                     let mut then_conditions = conditions.to_vec();
                     then_conditions.push(cond_text.clone());
@@ -2096,6 +2096,7 @@ impl Scope<'_, '_> {
             return Ok(());
         }
         let span = self.unit.span(call.start, call.end);
+        let connection = self.sql_connection(call);
         let fragment = crate::plugins::pgsql::embed_sql(
             &sql,
             &self.unit.file.path,
@@ -2104,7 +2105,12 @@ impl Scope<'_, '_> {
             &self.function.id,
             self.project.options,
         )?;
-        for node in fragment.nodes {
+        for mut node in fragment.nodes {
+            if node.kind == "sql_site" {
+                if let Some(name) = &connection {
+                    node.metadata["connection"] = json!(name);
+                }
+            }
             if !self.project.nodes.contains_key(&node.id) {
                 self.project.nodes.insert(node.id.clone(), node);
             }
@@ -2113,6 +2119,138 @@ impl Scope<'_, '_> {
             self.project.edges.entry(edge.id.clone()).or_insert(edge);
         }
         Ok(())
+    }
+
+    /// `if` / ternary text without comments that sit between the tokens.
+    fn condition_source(&self, start: usize, end: usize) -> String {
+        if start >= end || start >= self.unit.tokens.len() {
+            return String::new();
+        }
+        let last = (end - 1).min(self.unit.tokens.len() - 1);
+        let from = self.unit.tokens[start].start;
+        let to = self.unit.tokens[last].end;
+        let source = &self.unit.file.source;
+        let mut cuts: Vec<(usize, usize)> = self
+            .unit
+            .comments
+            .iter()
+            .filter(|comment| comment.end > from && comment.start < to)
+            .map(|comment| (comment.start.max(from), comment.end.min(to)))
+            .collect();
+        cuts.sort_by_key(|cut| cut.0);
+        let mut out = String::new();
+        let mut cursor = from;
+        for (begin, stop) in cuts {
+            if begin > cursor {
+                out.push_str(&source[cursor..begin]);
+            }
+            if stop > cursor {
+                cursor = stop;
+            }
+        }
+        if cursor < to {
+            out.push_str(&source[cursor..to]);
+        }
+        out
+    }
+
+    /// `Yii::$app->db2->createCommand` or `static::getDb()->createCommand`.
+    /// `getDb()` uses the connection stamped on the class (or an ancestor).
+    fn sql_connection(&self, call: &Expr) -> Option<String> {
+        let Kind::Call {
+            receiver: Some(receiver),
+            ..
+        } = &call.kind
+        else {
+            return None;
+        };
+        if let Some(name) = self.app_component(receiver) {
+            return Some(name);
+        }
+        let Kind::Call {
+            receiver: owner,
+            member,
+            static_,
+            ..
+        } = &receiver.kind
+        else {
+            return None;
+        };
+        if !member.eq_ignore_ascii_case("getDb") {
+            return None;
+        }
+        let class = self.get_db_class(owner.as_deref(), *static_)?;
+        self.inherited_connection(&class)
+    }
+
+    fn app_component(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            Kind::Property {
+                receiver,
+                member,
+                dynamic,
+                ..
+            } if !dynamic && is_yii_app(receiver) && !member.starts_with('$') => {
+                Some(member.clone())
+            }
+            Kind::Call {
+                receiver: Some(receiver),
+                member,
+                args,
+                ..
+            } if member.eq_ignore_ascii_case("get") && is_yii_app(receiver) => {
+                let name = self.expr_string(args.first()?)?;
+                (!name.is_empty()).then_some(name)
+            }
+            _ => None,
+        }
+    }
+
+    fn get_db_class(&self, receiver: Option<&Expr>, static_call: bool) -> Option<String> {
+        let receiver = receiver?;
+        if !static_call {
+            return match &receiver.kind {
+                Kind::Variable(name) if name == "this" => self.function.class.clone(),
+                _ => None,
+            };
+        }
+        match &receiver.kind {
+            Kind::Name(name) => match name.to_ascii_lowercase().as_str() {
+                "static" | "self" => self.function.class.clone(),
+                "parent" => {
+                    let class = self.function.class.as_deref()?;
+                    let parent = self.project.classes.get(class)?.parent.as_deref()?;
+                    Some(erase(parent).to_owned())
+                }
+                _ => Some(self.resolve_class(name)),
+            },
+            _ => None,
+        }
+    }
+
+    fn inherited_connection(&self, class: &str) -> Option<String> {
+        let mut seen = BTreeSet::new();
+        let mut current = Some(class.to_owned());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                return None;
+            }
+            let id = format!("class:{name}");
+            if self.project.nodes.contains_key(&id) {
+                if let Some(connection) = self.project.nodes[&id].metadata["connection"].as_str() {
+                    if !connection.is_empty() {
+                        return Some(connection.to_owned());
+                    }
+                }
+            }
+            current = self
+                .project
+                .classes
+                .get(&name)
+                .and_then(|decl| decl.parent.as_deref())
+                .map(|parent| erase(parent).to_owned());
+        }
+        None
     }
 
     fn sql_argument(&self, args: &[Expr], env: &Env) -> Option<String> {
@@ -3535,6 +3673,44 @@ fn class_parts(ty: &str) -> Vec<String> {
 /// `Base<Arg>` → `Base`.
 fn erase(part: &str) -> &str {
     part.split('<').next().unwrap_or(part)
+}
+
+fn is_yii_app(expr: &Expr) -> bool {
+    match &expr.kind {
+        Kind::Property {
+            member,
+            static_: true,
+            receiver,
+            ..
+        } => {
+            (member == "$app" || member == "app")
+                && matches!(&receiver.kind, Kind::Name(name) if name.eq_ignore_ascii_case("Yii") || name.ends_with("\\Yii"))
+        }
+        Kind::Variable(name) if name == "app" => true,
+        _ => false,
+    }
+}
+
+/// `Yii::$app->db2` or `Yii::$app->get('db2')` inside a `getDb()` body.
+pub(super) fn connection_in_body(unit: &Unit, start: usize, end: usize) -> Option<String> {
+    let end = end.min(unit.tokens.len());
+    let mut i = start;
+    while i + 2 < end {
+        if unit.tokens[i].text == "$app" && unit.is(i + 1, "->") {
+            let member = &unit.tokens[i + 2].text;
+            if member.eq_ignore_ascii_case("get") && i + 4 < end && unit.is(i + 3, "(") {
+                if let Some(name) = literal_string(&unit.tokens[i + 4].text) {
+                    if !name.is_empty() {
+                        return Some(name);
+                    }
+                }
+            } else if !member.starts_with('$') && (i + 3 >= end || !unit.is(i + 3, "(")) {
+                return Some(member.clone());
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn literal_string(raw: &str) -> Option<String> {

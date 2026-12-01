@@ -14,7 +14,7 @@ docker run --rm "$ATLAS_IMAGE" plugins
 docker compose -f docker-compose.build.yml push atlas
 ```
 
-Dockerfile собирает только образ приложения (`debian-slim` + бинарник). БД в Compose — официальный `postgres:17-bookworm` (`ATLAS_DB_IMAGE`), без pgvector и без публикации своего db-образа. Пароли, токены и каталог проекта задаются только при запуске Compose.
+Dockerfile собирает только образ приложения (`debian-slim` + бинарник). БД в Compose — `pgvector/pgvector:pg17` (`ATLAS_DB_IMAGE`); свой db-образ не публикуется. Пароли, токены и каталог проекта задаются только при запуске Compose. Volume, созданный со stock `postgres:17`, нужно пересоздать: в нём нет расширения vector.
 
 Имеется в виду публикация конкретного `ATLAS_IMAGE`; дополнительных `latest` команды не создают.
 
@@ -89,7 +89,7 @@ docker buildx imagetools inspect "$ATLAS_IMAGE"
 
 ```dotenv
 ATLAS_IMAGE=drlenux/memory-tools:0.3.6
-ATLAS_DB_IMAGE=postgres:17-bookworm
+ATLAS_DB_IMAGE=pgvector/pgvector:pg17
 ATLAS_POSTGRES_PASSWORD=
 ATLAS_AGENT_TOKEN=
 ATLAS_REVIEW_TOKEN=
@@ -121,7 +121,7 @@ docker compose logs -f atlas
 
 ## Обновление
 
-Задайте новый тег в `ATLAS_IMAGE` (БД — stock `postgres:17-bookworm`), сохранив Compose-проект, volume и параметры БД:
+Задайте новый тег в `ATLAS_IMAGE` (БД — `pgvector/pgvector:pg17`), сохранив Compose-проект, volume и параметры БД:
 
 ```sh
 docker compose pull atlas-db atlas

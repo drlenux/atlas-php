@@ -49,6 +49,11 @@ pub struct Config {
     pub mcp_hook: crate::mcp_hook::McpHook,
     /// Drop MCP lines with these `[resolution]` values.
     pub omit_resolutions: Vec<String>,
+    /// Markdown embeddings. Off unless `.atlas/setup.yaml` sets `ollama.enabled`.
+    pub ollama_enabled: bool,
+    pub ollama_model: String,
+    /// Deployment wiring (`ATLAS_OLLAMA_URL`), not a project setting.
+    pub ollama_url: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -100,6 +105,18 @@ impl Config {
         config.mcp_hook = setup.mcp_hook(&project_root)?;
         if let Some(omit) = &setup.mcp.omit_resolutions {
             config.omit_resolutions = omit.clone();
+        }
+        if setup.ollama.enabled {
+            let model = match setup.ollama.model.as_deref() {
+                Some(model) if model.trim().is_empty() => {
+                    return Err("ollama.model is empty".into());
+                }
+                Some(model) => model.trim().to_owned(),
+                None => "nomic-embed-text".to_owned(),
+            };
+            crate::docs::OllamaEmbedder::parse(&config.ollama_url, &model)?;
+            config.ollama_enabled = true;
+            config.ollama_model = model;
         }
         Ok(config)
     }
@@ -239,6 +256,11 @@ impl Config {
             logging: crate::logging::LoggingConfig::default(),
             mcp_hook: crate::mcp_hook::McpHook::default(),
             omit_resolutions: DEFAULT_OMIT_RESOLUTIONS.map(str::to_owned).to_vec(),
+            ollama_enabled: false,
+            ollama_model: "nomic-embed-text".into(),
+            ollama_url: env
+                .get("ATLAS_OLLAMA_URL", "http://127.0.0.1:11434")
+                .to_owned(),
         })
     }
 }

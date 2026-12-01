@@ -14,6 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use syntax::{Classes, Expression, Names};
 
 pub struct Yii2Plugin;
+
+/// Run after language graphs merge: `.sql` column types are not visible during enrich.
+pub fn apply_merged_column_types(graph: &mut GraphSnapshot) {
+    models::copy_column_types(graph);
+}
 impl FrameworkPlugin for Yii2Plugin {
     fn id(&self) -> &'static str {
         "yii2"

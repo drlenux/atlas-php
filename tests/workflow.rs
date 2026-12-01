@@ -81,6 +81,9 @@ async fn native_php_to_mcp_correction_reindex_review_and_analytics() {
             log: Default::default(),
             mcp_hook: Default::default(),
             omit_resolutions: vec![],
+            ollama_enabled: false,
+            ollama_url: "http://127.0.0.1:11434".into(),
+            ollama_model: "nomic-embed-text".into(),
         },
     );
     let id = "method:App\\Shop::choose";

@@ -1,6 +1,6 @@
 services:
   atlas-db:
-    image: ${ATLAS_DB_IMAGE:-postgres:17-bookworm}
+    image: ${ATLAS_DB_IMAGE:-pgvector/pgvector:pg17}
     restart: "no"
     environment:
       POSTGRES_DB: atlas

@@ -1,8 +1,11 @@
-# Merge services.atlas-db, services.atlas and volumes.atlas-postgres into the consumer Compose.
-# DB is stock PostgreSQL; only the Atlas app image is published by this project.
+# Merge services.atlas-db, services.atlas, services.ollama and the volumes into the consumer Compose.
+# The database image is PostgreSQL 17 with pgvector. The Atlas app image has no language runtime.
+# Start Ollama only when .atlas/setup.yaml sets ollama.enabled: docker compose up -d ollama
+# then: docker compose exec ollama ollama pull nomic-embed-text
+# Recreate atlas-postgres if the volume was created from stock postgres:17.
 services:
   atlas-db:
-    image: ${ATLAS_DB_IMAGE:-postgres:17-bookworm}
+    image: ${ATLAS_DB_IMAGE:-pgvector/pgvector:pg17}
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${ATLAS_POSTGRES_DB:-atlas}
@@ -50,6 +53,7 @@ services:
       ATLAS_CPU_LIMIT: ${ATLAS_CPU_LIMIT:-1}
       ATLAS_INDEX_WORKERS: ${ATLAS_INDEX_WORKERS:-0}
       ATLAS_MEMORY_LIMIT_MB: ${ATLAS_MEMORY_LIMIT_MB:-4096}
+      ATLAS_OLLAMA_URL: ${ATLAS_OLLAMA_URL:-http://ollama:11434}
     volumes:
       - type: bind
         source: ${ATLAS_HOST_PROJECT_ROOT:-.}
@@ -69,5 +73,13 @@ services:
     mem_limit: ${ATLAS_MEMORY_LIMIT_MB:-4096}m
     stop_grace_period: 30s
 
+  ollama:
+    image: ${ATLAS_OLLAMA_IMAGE:-ollama/ollama:latest}
+    restart: unless-stopped
+    volumes:
+      - atlas-ollama:/root/.ollama
+    mem_limit: ${ATLAS_OLLAMA_MEMORY_LIMIT_MB:-4096}m
+
 volumes:
   atlas-postgres:
+  atlas-ollama:

@@ -83,3 +83,13 @@ areas:
   console: { paths: [console] }
   common: { paths: [common], shared: true }
 
+# Markdown embeddings (separate from the PHP graph). Off by default.
+# When enabled, every *.md under the project is indexed, including vendor.
+# .git, .idea, .vscode, node_modules, target and .atlas are still skipped.
+# Also start Ollama: docker compose up -d ollama
+#   then: docker compose exec ollama ollama pull nomic-embed-text
+# The URL is ATLAS_OLLAMA_URL (Compose default http://ollama:11434), not this file.
+ollama:
+  enabled: false
+  model: nomic-embed-text   # 768 dimensions; a different size is rejected
+

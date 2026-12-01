@@ -195,6 +195,9 @@ impl PluginRegistry {
             merge_language_graph(&mut result, graph);
             options.check(result.nodes.len() + result.edges.len() + result.diagnostics.len())?;
         }
+        if frameworks.iter().any(|id| id == "yii2") {
+            crate::plugins::yii2::apply_merged_column_types(&mut result);
+        }
         label_areas(&mut result, &options.areas);
         Ok(result)
     }

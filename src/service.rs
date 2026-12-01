@@ -79,6 +79,41 @@ impl AtlasService {
         }
     }
 
+    /// Stored markdown hashes, so an unchanged file is not sent to Ollama again.
+    pub fn document_hashes(&mut self) -> Result<BTreeMap<String, String>> {
+        self.repository.doc_files()
+    }
+
+    pub fn store_documents(
+        &mut self,
+        files: &[crate::docs::PreparedFile],
+        remove: &[String],
+    ) -> Result<()> {
+        for file in files {
+            self.repository
+                .replace_doc_file(&file.path, &file.hash, &file.chunks)?;
+        }
+        if !remove.is_empty() {
+            self.repository.delete_doc_files(remove)?;
+        }
+        Ok(())
+    }
+
+    pub fn document_stats(&mut self) -> Result<(u64, u64)> {
+        self.repository.doc_stats()
+    }
+
+    pub fn search_documents(
+        &mut self,
+        embedding: &[f32],
+        limit: usize,
+        path_prefix: Option<&str>,
+        include_vendor: bool,
+    ) -> Result<Vec<crate::docs::DocHit>> {
+        self.repository
+            .search_docs(embedding, limit, path_prefix, include_vendor)
+    }
+
     /// Share watcher/publication status across MCP pool slots and the indexer.
     pub fn with_progress(mut self, progress: IndexingProgress) -> Self {
         self.progress = progress;

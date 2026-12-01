@@ -125,6 +125,39 @@ fn guard_in_a_sibling_block_does_not_apply() {
 }
 
 #[test]
+fn call_condition_drops_comments_between_tokens() {
+    let src = r#"<?php
+namespace App;
+class FreeSpins {
+  public function createFreeSpin($userId) {}
+}
+class C {
+  private FreeSpins $f;
+  public function run($qty, $fs) {
+    if ($qty > 0 /* legacy: keep until sync */ && !$fs->isEnded()) {
+      $this->f->createFreeSpin($qty);
+    }
+  }
+}
+"#;
+    let mut s = service_for(src);
+    let tree = s
+        .callers_tree(&CallersRequest {
+            root_id: TARGET.into(),
+            levels: 1,
+            max_nodes: 20,
+            exclude_paths: None,
+            include_paths: None,
+        })
+        .unwrap();
+    let text = mcp_text::callers(&s.freshness().unwrap(), &tree);
+    let line = text.lines().find(|l| l.contains("C::run")).expect(&text);
+    assert!(!line.contains("legacy"), "{line}");
+    assert!(line.contains("$qty > 0"), "{line}");
+    assert!(line.contains("!$fs->isEnded()"), "{line}");
+}
+
+#[test]
 fn callers_tree_shows_guards() {
     let mut s = service_for(SRC);
     let tree = s

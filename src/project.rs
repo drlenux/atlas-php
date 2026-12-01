@@ -166,6 +166,9 @@ impl SourceWalk<'_> {
             logging: crate::logging::LoggingConfig::default(),
             mcp_hook: crate::mcp_hook::McpHook::default(),
             omit_resolutions: Vec::new(),
+            ollama_enabled: false,
+            ollama_model: "nomic-embed-text".into(),
+            ollama_url: "http://127.0.0.1:11434".into(),
         };
         list_source_paths(&config)
     }

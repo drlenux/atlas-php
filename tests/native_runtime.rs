@@ -101,9 +101,10 @@ fn runtime_images_split_app_and_stock_postgres_without_language_runtimes() {
     assert!(!docker.contains("FROM composer:"));
     let compose = include_str!("../docker-compose.yml");
     assert!(compose.contains("atlas-db:") && compose.contains("host=atlas-db"));
-    assert!(compose.contains("postgres:17-bookworm"));
+    assert!(compose.contains("pgvector/pgvector:pg17"));
+    assert!(compose.contains("ollama:") && compose.contains("ATLAS_OLLAMA_URL"));
     assert!(!compose.contains("memory-tools-db"));
-    assert!(!compose.contains("pgvector/"));
+    assert!(!compose.contains("postgres:17-bookworm"));
     assert!(
         !compose.contains("ATLAS_LANGUAGE_PLUGINS") && !compose.contains("ATLAS_FRAMEWORK_PLUGINS")
     );

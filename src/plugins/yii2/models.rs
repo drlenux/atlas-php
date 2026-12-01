@@ -620,6 +620,68 @@ pub(super) fn apply_ddl_column_links(graph: &mut GraphSnapshot) {
     }
 }
 
+/// DDL columns live in the pgsql graph; AR properties live in the php graph.
+/// Copy `type` onto the property, and onto `save()` writes, only after the languages merge.
+pub(super) fn copy_column_types(graph: &mut GraphSnapshot) {
+    let column_types: BTreeMap<String, String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "column")
+        .filter_map(|node| {
+            let ty = node.metadata["type"].as_str().filter(|ty| !ty.is_empty())?;
+            Some((node.id.clone(), ty.to_owned()))
+        })
+        .collect();
+    let prop_types: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "maps_column")
+        .filter_map(|edge| {
+            let ty = column_types.get(edge.to.as_deref()?)?;
+            Some((edge.from.clone(), ty.clone()))
+        })
+        .collect();
+    for (prop_id, ty) in prop_types {
+        if let Some(node) = graph.nodes.iter_mut().find(|n| n.id == prop_id) {
+            node.metadata["column_type"] = json!(ty);
+        }
+    }
+    stamp_dirty_column_types(graph);
+}
+
+/// A `save()` write is only meaningful next to the DDL type: `numeric` comes back
+/// as a string, `double precision` as a float, and strict dirty-checking treats them differently.
+fn stamp_dirty_column_types(graph: &mut GraphSnapshot) {
+    let types: BTreeMap<String, String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "property")
+        .filter_map(|node| {
+            let ty = node.metadata["column_type"].as_str()?;
+            Some((node.id.clone(), ty.to_owned()))
+        })
+        .collect();
+    let mut sites = Vec::new();
+    for edge in graph.edges.iter_mut() {
+        if edge.kind != "writes" || edge.metadata["persist"] != "changed_only" {
+            continue;
+        }
+        let Some(prop) = edge.to.as_deref() else {
+            continue;
+        };
+        let Some(ty) = types.get(prop) else {
+            continue;
+        };
+        edge.metadata["column_type"] = json!(ty);
+        sites.push((edge.from.clone(), ty.clone()));
+    }
+    for (site_id, ty) in sites {
+        if let Some(node) = graph.nodes.iter_mut().find(|n| n.id == site_id) {
+            node.metadata["column_type"] = json!(ty);
+        }
+    }
+}
+
 fn own_method<'a>(index: &'a Index<'_>, class: &str, name: &str) -> Option<&'a Node> {
     index.methods(class, name).into_iter().find(|m| {
         m.qualified_name

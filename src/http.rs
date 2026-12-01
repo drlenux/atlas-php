@@ -1,4 +1,5 @@
 use crate::{
+    docs::Embedder,
     domain::{
         AtlasError, CallersRequest, ContextRequest, Detail, Direction, ErrorKind, Expansion,
         NodeSearch, SearchMode, SearchPage,
@@ -35,7 +36,7 @@ use std::{
 pub const MCP_VERSION: &str = "2025-11-25";
 
 /// Sent on `initialize`: the only guidance a client has when the project ships no CLAUDE.md/skill.
-const MCP_INSTRUCTIONS: &str = "Code Atlas is the code graph of this PHP/Yii2 project. USE IT FIRST, instead of shell grep/rg/sed/find and instead of reading whole *.php files: atlas_search finds a symbol, atlas_outline shows a class/method (members, calls, called_by), atlas_grep is full-text search over live sources, atlas_read reads a narrow slice. Call Atlas before shell grep for any PHP question: who calls X, where a field is written, which SQL/view touches it, where a REQ-ID or string is. Shell grep stays for JS/CSS/translations/git history only.\nCallers: atlas_outline sections:[\"called_by\"] lists every direct caller with call arguments (expression) and guards:[...] (nearest early-exit checks before the call). Read each caller across all areas with atlas_read: the graph shows the call, not the neighbouring checks in the same action. Empty called_by is not proof of unused code: confirm with atlas_grep. atlas_context direction in = callers tree.\nResults are grep-style text, not JSON. Lines may carry an [area] label (application folder from .atlas/setup.yaml); area:\"admin\" limits search, grep, outline callers and callers trees. atlas_batch runs up to 10 read-only calls at once (each call needs arguments:{...}). atlas_search withGrep adds source lines atlas missed. Tests are excluded unless include_tests. Graph resolution is not proof of unused code. Returned context is measured as delivery, not actual agent usage.";
+const MCP_INSTRUCTIONS: &str = "Code Atlas is the code graph of this PHP/Yii2 project. USE IT FIRST, instead of shell grep/rg/sed/find and instead of reading whole *.php files: atlas_search finds a symbol, atlas_outline shows a class/method (members, calls, called_by), atlas_grep is full-text search over live sources, atlas_read reads a narrow slice. Call Atlas before shell grep for any PHP question: who calls X, where a field is written, which SQL/view touches it, where a REQ-ID or string is. Shell grep stays for JS/CSS/translations/git history only.\nCallers: atlas_outline sections:[\"called_by\"] lists every direct caller with call arguments (expression) and guards:[...] (nearest early-exit checks before the call). Read each caller across all areas with atlas_read: the graph shows the call, not the neighbouring checks in the same action. Empty called_by is not proof of unused code: confirm with atlas_grep. atlas_context direction in = callers tree.\nResults are grep-style text, not JSON. Lines may carry an [area] label (application folder from .atlas/setup.yaml); area:\"admin\" limits search, grep, outline callers and callers trees. atlas_batch runs up to 10 read-only calls at once (each call needs arguments:{...}). atlas_search withGrep adds source lines atlas missed. Tests are excluded unless include_tests. Graph resolution is not proof of unused code. Returned context is measured as delivery, not actual agent usage. atlas_docs is the vector tool for Markdown questions (README, specs, vendor docs): call it with the question text, then read a hit further with atlas_read path and around_line. PHP symbols, callers, writes and SQL stay on atlas_search, atlas_outline and atlas_grep. path_prefix limits the folder. Vendor markdown is left out unless include_vendor. # docs disabled means ollama.enabled is off.";
 static DELIVERY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -72,6 +73,10 @@ pub struct HttpConfig {
     pub mcp_hook: crate::mcp_hook::McpHook,
     /// Drop tool-text lines with these `[resolution]` tokens.
     pub omit_resolutions: Vec<String>,
+    /// Markdown search. Off unless `.atlas/setup.yaml` sets `ollama.enabled`.
+    pub ollama_enabled: bool,
+    pub ollama_url: String,
+    pub ollama_model: String,
 }
 
 #[derive(Clone)]
@@ -932,6 +937,18 @@ struct GrepArgs {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DocsArgs {
+    query: String,
+    limit: Option<usize>,
+    /// Only chunks under this relative folder (`docs`, `vendor/yiisoft`).
+    path_prefix: Option<String>,
+    /// Package docs under vendor/. Off unless the caller asks.
+    #[serde(default)]
+    include_vendor: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadArgs {
     path: Option<String>,
     entity_id: Option<String>,
@@ -985,12 +1002,13 @@ struct BatchArgs {
 /// Calls per `atlas_batch` request.
 const MAX_BATCH_CALLS: usize = 10;
 /// Read-only tools a batch may run (no nesting, no corrections).
-const BATCH_TOOLS: [&str; 5] = [
+const BATCH_TOOLS: [&str; 6] = [
     "atlas_search",
     "atlas_context",
     "atlas_outline",
     "atlas_grep",
     "atlas_read",
+    "atlas_docs",
 ];
 
 /// Agents repeatedly put tool fields next to `tool` instead of under `arguments`
@@ -1235,6 +1253,55 @@ fn call_tool(
             )?;
             Ok(mcp_text::grep(&service.freshness()?, &page))
         }
+        "atlas_docs" => {
+            if !config.ollama_enabled {
+                return Ok("# docs disabled: set ollama.enabled: true in .atlas/setup.yaml and start the ollama service\n".into());
+            }
+            let args: DocsArgs = arguments(args)?;
+            let query = args.query.trim();
+            if query.is_empty() {
+                return Err(ToolError::Arguments("query is empty".into()));
+            }
+            let limit = bounded(args.limit.unwrap_or(8), 1, 20, "limit")?;
+            let (files, chunks) = service.document_stats()?;
+            let prefix =
+                crate::docs::normalize_doc_prefix(args.path_prefix.as_deref().unwrap_or(""))
+                    .map_err(AtlasError::invalid)?;
+            if prefix.as_deref().is_some_and(crate::docs::is_vendor_doc) && !args.include_vendor {
+                return Err(ToolError::Arguments(
+                    "path_prefix under vendor requires include_vendor".into(),
+                ));
+            }
+            if chunks == 0 {
+                return Ok(crate::docs::format_hits(
+                    &[],
+                    files,
+                    chunks,
+                    !args.include_vendor,
+                ));
+            }
+            let embedder =
+                crate::docs::OllamaEmbedder::parse(&config.ollama_url, &config.ollama_model)
+                    .map_err(AtlasError::invalid)?;
+            let vectors = embedder
+                .embed(&[crate::docs::query_input(query)])
+                .map_err(AtlasError::invalid)?;
+            let embedding = vectors
+                .first()
+                .ok_or_else(|| AtlasError::invalid("ollama returned no embedding"))?;
+            let hits = service.search_documents(
+                embedding,
+                limit,
+                prefix.as_deref(),
+                args.include_vendor,
+            )?;
+            Ok(crate::docs::format_hits(
+                &hits,
+                files,
+                chunks,
+                !args.include_vendor,
+            ))
+        }
         "atlas_read" => {
             let args: ReadArgs = arguments(args)?;
             let slice = service.read_source(
@@ -1420,6 +1487,7 @@ fn tool_definitions(config: &HttpConfig) -> Vec<Value> {
         json!({"name":"atlas_grep","description":"USE INSTEAD OF shell grep/rg for PHP and project text: full-text search over live sources (PHP, configs, comments, templates), including files without graph nodes. Literal or regex, case_sensitive, word (identifier boundaries), path_prefix, path_glob, include_vendor. Text result in ripgrep layout: `# grep hits=N scanned=F complete|next_cursor=C [incomplete] [excluded.<reason>=N]`, matches `path:line:col: text`, context `path-line- text`, files_with_matches one path per line, count `path:N`, `# skipped path reason`, `# error path: message`. Test code is left out unless include_tests; .git/.idea/.vscode are never scanned. No match lines and no `incomplete` means no match.","inputSchema":{"type":"object","properties":{"area":{"type":["string","array"],"items":{"type":"string"},"description":"Only these areas (prefixes from .atlas/setup.yaml areas, e.g. partner, admin)"},"include_tests":{"type":"boolean","default":false,"description":"Keep files under ATLAS_TEST_PATHS (left out by default, counted as excluded.tests)"},"query":{"type":"string","minLength":1},"regex":{"type":"boolean","default":false},"case_sensitive":{"type":"boolean","default":true},"word":{"type":"boolean","default":false},"path_prefix":{"type":"string"},"path_glob":{"type":["string","array"],"items":{"type":"string"},"description":"Glob(s) on the relative path: * ** ? [abc] [!abc] {a,b}; entries starting with ! exclude, e.g. [\"*.php\",\"!*/tests/*\"]"},"include_vendor":{"type":"boolean","default":false},"output":{"type":"string","enum":["content","files_with_matches","count"],"default":"content"},"context":{"type":"integer","minimum":0,"maximum":5,"default":0},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50},"cursor":{"type":"string","description":"next_cursor from previous page (path:line)"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"atlas_read","description":"Read live source lines: path+start_line/end_line, around_line+context, or entity_id (graph span, current file text). Max 400 lines. Text result: `# path:start-end [truncated]`, optional `# in: kind name path:start-end | id=…` (declaration that contains the requested line — use this when a spec file:line has drifted), then `line: text`. Prefer entity_id or search by symbol when the name is known; around_line recovers from stale line numbers.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"entity_id":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"around_line":{"type":"integer","minimum":1},"context":{"type":"integer","minimum":0,"maximum":50,"default":20,"description":"Lines around around_line, or ignored when start/end set"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"atlas_correct","description":"Correct existing node or edge knowledge at agent trust level 2. Requires current revision (rev= on the node/edge line); cannot overwrite level 3 or create/delete objects. Patch contains metadata and optional edge to target. Text result: `# correction` and key=value lines.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["node","edge"]},"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"patch":{"type":"object","properties":{"metadata":{"type":"object"},"to":{"type":["string","null"]}},"additionalProperties":false},"reason":{"type":"string","minLength":1}},"required":["kind","id","expected_revision","patch","reason"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
-        json!({"name":"atlas_batch","description":"Run 1-10 atlas tool calls in one request (like chaining shell commands). Result: one `# index` line, then `## [n] <tool>` followed by that tool's text, or `## [n] <tool> error: ...`; a failing call does not stop the others. Prefer {\"tool\":\"atlas_outline\",\"arguments\":{\"entity_id\":\"method:A::b\"}}; flat {\"tool\":\"atlas_outline\",\"entity_id\":\"method:A::b\"} is also accepted (fields next to tool are folded into arguments).","inputSchema":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"tool":{"type":"string","enum":["atlas_search","atlas_context","atlas_outline","atlas_grep","atlas_read"]},"arguments":{"type":"object"}},"required":["tool"],"additionalProperties":true}}},"required":["calls"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+        json!({"name":"atlas_docs","description":"Vector search over project Markdown. Use for a question answered by prose (README, spec). Package docs need include_vendor. Do not use it for PHP symbols, callers, writes or SQL (atlas_search, atlas_outline, atlas_grep). query is the question in natural language. path_prefix limits the folder (docs, or vendor/yiisoft with include_vendor). Text result: `# docs hits=N files=F chunks=C`, then `## path:line distance=D` and the chunk text. Cosine distance, 0 is closest; hits are nearest first. Continue with atlas_read path + around_line. `# docs disabled` means ollama.enabled is off. `chunks=0` means the index is empty. `vendor=excluded` means package markdown was left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Question to embed and compare with markdown chunks"},"path_prefix":{"type":"string","description":"Relative folder to search, e.g. docs or vendor/yiisoft"},"include_vendor":{"type":"boolean","default":false,"description":"Keep markdown under vendor/. Required when path_prefix is under vendor"},"limit":{"type":"integer","minimum":1,"maximum":20,"default":8}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
+        json!({"name":"atlas_batch","description":"Run 1-10 atlas tool calls in one request (like chaining shell commands). Result: one `# index` line, then `## [n] <tool>` followed by that tool's text, or `## [n] <tool> error: ...`; a failing call does not stop the others. Prefer {\"tool\":\"atlas_outline\",\"arguments\":{\"entity_id\":\"method:A::b\"}}; flat {\"tool\":\"atlas_outline\",\"entity_id\":\"method:A::b\"} is also accepted (fields next to tool are folded into arguments).","inputSchema":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"tool":{"type":"string","enum":["atlas_search","atlas_context","atlas_outline","atlas_grep","atlas_read","atlas_docs"]},"arguments":{"type":"object"}},"required":["tool"],"additionalProperties":true}}},"required":["calls"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
     ]
 }
