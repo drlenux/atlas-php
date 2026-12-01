@@ -27,7 +27,7 @@ Differences from grep that remain:
 Atlas-only options:
   --area=NAME[,NAME]  limit to areas of .atlas/setup.yaml (an operand inside an area passes it itself)
   --include-vendor    search vendor/ too when the operand is the project root
-  --nodes             after the grep output, print atlas_search graph nodes for the pattern
+  --nodes             after the grep output, print graph nodes: class, resolution, short conditions
 
 ENV: ATLAS_AGENT_TOKEN / ATLAS_HOST_PORT / ATLAS_URL for `--nodes` or ATLAS_GREP_REMOTE;
      unset ones are read from <root>/.atlas/.env.
@@ -936,6 +936,208 @@ def _glob_escape(path: str) -> str:
     return re.sub(r"([*?\[\]{}])", r"[\1]", path)
 
 
+# Same bounds as the callers tree (`short` / two innermost conditions). `--nodes` is
+# printed on ordinary symbol searches; a full `if` and a commented-out call drown
+# receiver_class and the resolution.
+_NODE_TEXT_LIMIT = 100
+_NODE_CONDITIONS_KEPT = 2
+
+
+def _compact_node_line(line: str) -> str:
+    head, identity = _split_identity(line)
+    return _shorten_comment_expression(_rewrite_conditions(head)) + identity
+
+
+def _split_identity(line: str) -> Tuple[str, str]:
+    marker = " | id="
+    at = line.rfind(marker)
+    if at < 0:
+        return line, ""
+    return line[:at], line[at:]
+
+
+def _rewrite_conditions(text: str) -> str:
+    spans = _condition_spans(text)
+    if not spans:
+        return text
+    kept = spans[-_NODE_CONDITIONS_KEPT:]
+    parts: List[str] = []
+    cursor = 0
+    if len(spans) > len(kept):
+        parts.append(text[: spans[0][0]])
+        parts.append(" …")
+        cursor = kept[0][0]
+    for start, end in kept:
+        parts.append(text[cursor:start])
+        parts.append(_format_condition(text[start:end]))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _condition_spans(text: str) -> List[Tuple[int, int]]:
+    """` if(...)` at paren depth 0. A call expression may contain `if(` inside parens."""
+    spans: List[Tuple[int, int]] = []
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            i += 1
+            continue
+        if char in "'\"":
+            quote = char
+            i += 1
+            continue
+        if char == "(":
+            depth += 1
+            i += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and text.startswith(" if(", i):
+            end = _close_paren(text, i + 3)
+            spans.append((i, end))
+            i = end
+            continue
+        i += 1
+    return spans
+
+
+def _close_paren(text: str, open_at: int) -> int:
+    depth = 1
+    quote = ""
+    i = open_at + 1
+    while i < len(text) and depth:
+        char = text[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            i += 1
+            continue
+        if char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        i += 1
+    return i
+
+
+def _format_condition(chunk: str) -> str:
+    if not (chunk.startswith(" if(") and chunk.endswith(")")):
+        return chunk
+    body = " ".join(_strip_comments(chunk[4:-1]).split())
+    if len(body) > _NODE_TEXT_LIMIT:
+        body = body[: _NODE_TEXT_LIMIT - 1] + "…"
+    return f" if({body})"
+
+
+def _strip_comments(body: str) -> str:
+    """Drop `/* */`. A collapsed `//` / `#` comment has lost its newline: drop words
+    until the next token that is still code (`$…`, `&&`, `->`)."""
+    body = re.sub(r"/\*.*?\*/", " ", body)
+    out: List[str] = []
+    i = 0
+    while i < len(body):
+        line_comment = body.startswith("//", i) and (i == 0 or body[i - 1] != ":")
+        hash_comment = (
+            body[i] == "#"
+            and (i == 0 or body[i - 1].isspace())
+            and not body.startswith("#[", i)
+        )
+        if line_comment or hash_comment:
+            i = _skip_comment_words(body, i + (2 if line_comment else 1))
+            out.append(" ")
+            continue
+        out.append(body[i])
+        i += 1
+    return "".join(out)
+
+
+def _skip_comment_words(body: str, i: int) -> int:
+    i = _skip_space(body, i)
+    while i < len(body):
+        end = i
+        while end < len(body) and not body[end].isspace():
+            end += 1
+        if _looks_like_code(body[i:end]):
+            return i
+        i = _skip_space(body, end)
+    return i
+
+
+def _skip_space(body: str, i: int) -> int:
+    while i < len(body) and body[i].isspace():
+        i += 1
+    return i
+
+
+def _looks_like_code(word: str) -> bool:
+    if not word:
+        return False
+    if word in {"&&", "||", "and", "or", "xor"}:
+        return True
+    if word[0] in "$!(" or word[0].isdigit():
+        return True
+    if "->" in word or "::" in word or "(" in word:
+        return True
+    return any(op in word for op in ("===", "!==", "==", "!=", ">=", "<=", ">", "<"))
+
+
+def _shorten_comment_expression(text: str) -> str:
+    if not re.search(r"(?:^| )commented(?: |$)", _mask_conditions(text)):
+        return text
+    for match in re.finditer(r'(?<![\w.])expression=("(?:\\.|[^"\\])*"|[^\s]+)', text):
+        if any(start <= match.start() < end for start, end in _condition_spans(text)):
+            continue
+        value = " ".join(_decode_field(match.group(1)).split()).lstrip("*").strip()
+        if len(value) <= _NODE_TEXT_LIMIT:
+            return text
+        value = value[: _NODE_TEXT_LIMIT - 1] + "…"
+        encoded = json.dumps(value, ensure_ascii=False) if _needs_quotes(value) else value
+        return text[: match.start(1)] + encoded + text[match.end(1) :]
+    return text
+
+
+def _mask_conditions(text: str) -> str:
+    parts: List[str] = []
+    cursor = 0
+    for start, end in _condition_spans(text):
+        parts.append(text[cursor:start])
+        parts.append(" " * (end - start))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _decode_field(raw: str) -> str:
+    if raw.startswith('"'):
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+        if isinstance(loaded, str):
+            return loaded
+    return raw
+
+
+def _needs_quotes(value: str) -> bool:
+    return not value or any(char.isspace() or char == '"' for char in value) or value[0] in "[{"
+
+
 def _print_nodes(query: Query, opts: Opts, operands: List[Operand], printer: Printer) -> None:
     if opts.quiet or opts.count or opts.files_with_matches:
         return
@@ -960,7 +1162,7 @@ def _print_nodes(query: Query, opts: Opts, operands: List[Operand], printer: Pri
             elif line and not line.startswith("#"):
                 path = line.split(":", 1)[0]
                 if any(o.atlas and _under(path, o.rel) for o in operands):
-                    lines.append(line)
+                    lines.append(_compact_node_line(line))
         if not cursor:
             break
     if lines:
