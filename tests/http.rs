@@ -137,6 +137,62 @@ async fn indexing_status_requires_review_token_and_does_not_wait_for_service() {
     publication.join().unwrap();
 }
 
+#[tokio::test]
+async fn indexing_websocket_accepts_query_token_and_rejects_wrong_roles() {
+    let app = router(service(), config());
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::get("/api/indexing/ws")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let agent = app
+        .clone()
+        .oneshot(
+            Request::get("/api/indexing/ws?token=agent-secret")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent.status(), StatusCode::UNAUTHORIZED);
+
+    let upgraded = app
+        .oneshot(
+            Request::get("/api/indexing/ws?token=review-secret")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // tower::oneshot cannot finish the upgrade handshake; auth must still pass
+    // (101 Switching Protocols or 426 Upgrade Required), never 401.
+    assert_ne!(upgraded.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        upgraded.status() == StatusCode::SWITCHING_PROTOCOLS
+            || upgraded.status() == StatusCode::UPGRADE_REQUIRED,
+        "unexpected status {}",
+        upgraded.status()
+    );
+}
+
 async fn call(app: axum::Router, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
     let response = app
         .oneshot(

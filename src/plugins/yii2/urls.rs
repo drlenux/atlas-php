@@ -11,10 +11,14 @@ pub(super) fn enrich_urls(
     graph: &mut GraphSnapshot,
     options: &AnalysisOptions,
 ) -> Result<(), String> {
+    // Two file passes (rules, then Url::to / asset sites); total stays honest under workers.
+    let total = files.len().saturating_mul(2);
     options
         .progress
-        .phase("analysis", "yii2_urls", Some(files.len()), "files");
-    let module_apps = module_registrations(files, options)?;
+        .phase("analysis", "yii2_urls", Some(total), "files");
+    let workers = options.workers.min(files.len().max(1)).max(1);
+    options.progress.set_workers(workers);
+    let module_apps = module_registrations(files, options, workers)?;
     let mut routes: BTreeMap<String, RouteFact> = BTreeMap::new();
     // Convention: Controller::actionX → app:controller/x or app:module/controller/x
     for node in &graph.nodes {
@@ -67,18 +71,39 @@ pub(super) fn enrich_urls(
         }
     }
     // urlManager rules + top-level return arrays in *routes.php
-    for file in files {
-        options.check(graph.nodes.len() + graph.edges.len())?;
-        if !file.path.ends_with(".php") {
-            continue;
-        }
-        scan_php_rules(file, options, &mut routes)?;
+    let mut rule_slots: Vec<Option<Result<BTreeMap<String, RouteFact>, String>>> =
+        files.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut rule_slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let file = &files[position];
+            options.progress.work_started(&file.path);
+            let mut local = BTreeMap::new();
+            let outcome = if file.path.ends_with(".php") {
+                options.check(0)?;
+                scan_php_rules(file, options, &mut local).map(|()| local)
+            } else {
+                Ok(local)
+            };
+            options.progress.work_finished(&file.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
+    for slot in rule_slots {
+        merge_routes(
+            &mut routes,
+            slot.expect("yii2 url rules worker filled its slot")?,
+        );
     }
+    let mut known: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut route_ids = BTreeMap::new();
     for (key, fact) in &routes {
         let id = format!("route:{key}");
         route_ids.insert(key.clone(), id.clone());
-        if graph.nodes.iter().any(|n| n.id == id) {
+        if !known.insert(id.clone()) {
             continue;
         }
         graph.nodes.push(Node {
@@ -110,16 +135,171 @@ pub(super) fn enrich_urls(
             ));
         }
     }
+    let route_index = RouteIndex::build(&route_ids);
     // PHP Url::to / createUrl + string paths in js/html/vue
-    for file in files {
-        options.check(graph.nodes.len() + graph.edges.len())?;
-        if file.path.ends_with(".php") {
-            scan_php_url_refs(file, options, &route_ids, graph)?;
-        } else if is_web_asset(&file.path) {
-            scan_web_url_sites(file, &route_ids, graph);
+    type UrlRefDelta = (Vec<Node>, Vec<Edge>);
+    let mut ref_slots: Vec<Option<Result<UrlRefDelta, String>>> =
+        files.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut ref_slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let file = &files[position];
+            options.progress.work_started(&file.path);
+            options.check(0)?;
+            let outcome = scan_file_url_refs(file, options, &route_index);
+            options.progress.work_finished(&file.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
+    for slot in ref_slots {
+        let (nodes, edges) = slot.expect("yii2 url refs worker filled its slot")?;
+        for node in nodes {
+            if known.insert(node.id.clone()) {
+                graph.nodes.push(node);
+            }
         }
+        graph.edges.extend(edges);
     }
     Ok(())
+}
+
+fn merge_routes(into: &mut BTreeMap<String, RouteFact>, from: BTreeMap<String, RouteFact>) {
+    for (key, fact) in from {
+        match into.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(fact);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                for action in fact.actions {
+                    if !slot.get().actions.contains(&action) {
+                        slot.get_mut().actions.push(action);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_file_url_refs(
+    file: &SourceFile,
+    options: &AnalysisOptions,
+    routes: &RouteIndex,
+) -> Result<(Vec<Node>, Vec<Edge>), String> {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut local_ids = BTreeSet::new();
+    if file.path.ends_with(".php") {
+        scan_php_url_refs(
+            file,
+            options,
+            routes,
+            &mut nodes,
+            &mut edges,
+            &mut local_ids,
+        )?;
+    } else if is_web_asset(&file.path) {
+        scan_web_url_sites(file, routes, &mut nodes, &mut edges, &mut local_ids);
+    }
+    Ok((nodes, edges))
+}
+
+/// O(1)/O(log n) lookup for `resolve_route_id` instead of scanning every route key.
+struct RouteIndex {
+    by_key: BTreeMap<String, String>,
+    /// `app` → lookup key → candidate route keys under that app.
+    by_app_suffix: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Lookup key → candidate route keys (no app folder in the source path).
+    by_suffix: BTreeMap<String, Vec<String>>,
+}
+
+impl RouteIndex {
+    fn build(route_ids: &BTreeMap<String, String>) -> Self {
+        let mut by_app_suffix: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let mut by_suffix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for key in route_ids.keys() {
+            if let Some((app, rest)) = key.split_once(':') {
+                let app_map = by_app_suffix.entry(app.to_owned()).or_default();
+                register_suffixes(app_map, rest, key);
+            }
+            register_suffixes(&mut by_suffix, key, key);
+            if let Some((_, rest)) = key.split_once(':') {
+                register_suffixes(&mut by_suffix, rest, key);
+            }
+        }
+        Self {
+            by_key: route_ids.clone(),
+            by_app_suffix,
+            by_suffix,
+        }
+    }
+
+    fn resolve(&self, key: &str, path: &str) -> Option<String> {
+        if let Some(app) = app_id_from_path(path) {
+            let scoped = format!("{app}:{key}");
+            if let Some(id) = self.by_key.get(&scoped) {
+                return Some(id.clone());
+            }
+            let hits = self
+                .by_app_suffix
+                .get(&app)
+                .and_then(|m| m.get(key))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            return unique_route_id(&self.by_key, hits);
+        }
+        if let Some(id) = self.by_key.get(key) {
+            return Some(id.clone());
+        }
+        let hits = self.by_suffix.get(key).map(|v| v.as_slice()).unwrap_or(&[]);
+        if let Some(id) = unique_route_id(&self.by_key, hits) {
+            return Some(id);
+        }
+        // Rare paths outside app folders: lookup may be a longer URL ending with a route key.
+        let mut reverse: Vec<String> = self
+            .by_key
+            .keys()
+            .filter(|k| {
+                key == k.as_str()
+                    || key.ends_with(&format!(":{k}"))
+                    || key.ends_with(&format!("/{k}"))
+                    || key.ends_with(k.as_str())
+            })
+            .cloned()
+            .collect();
+        reverse.sort();
+        reverse.dedup();
+        unique_route_id(&self.by_key, &reverse)
+    }
+}
+
+fn register_suffixes(into: &mut BTreeMap<String, Vec<String>>, rest: &str, key: &str) {
+    into.entry(rest.to_owned())
+        .or_default()
+        .push(key.to_owned());
+    let mut remaining = rest;
+    while let Some((_, suffix)) = remaining.split_once('/') {
+        into.entry(suffix.to_owned())
+            .or_default()
+            .push(key.to_owned());
+        remaining = suffix;
+    }
+}
+
+fn unique_route_id(route_ids: &BTreeMap<String, String>, hits: &[String]) -> Option<String> {
+    let mut keys: Vec<&String> = hits.iter().collect();
+    keys.sort();
+    keys.dedup();
+    let mut ids: Vec<&String> = keys.iter().filter_map(|k| route_ids.get(*k)).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.len() == 1 {
+        Some(ids[0].clone())
+    } else {
+        None
+    }
 }
 
 struct RouteFact {
@@ -246,40 +426,63 @@ fn scan_php_rules(
 fn module_registrations(
     files: &[SourceFile],
     options: &AnalysisOptions,
+    workers: usize,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    type ModuleApps = BTreeMap<String, BTreeSet<String>>;
+    let mut slots: Vec<Option<Result<ModuleApps, String>>> = files.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let file = &files[position];
+            *slot = Some(scan_module_registrations(file, options));
+            Ok(())
+        },
+    )?;
+    let mut out: ModuleApps = BTreeMap::new();
+    for slot in slots {
+        for (module, apps) in slot.expect("yii2 module worker filled its slot")? {
+            out.entry(module).or_default().extend(apps);
+        }
+    }
+    Ok(out)
+}
+
+fn scan_module_registrations(
+    file: &SourceFile,
+    options: &AnalysisOptions,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for file in files {
-        if !file.path.ends_with(".php") {
+    if !file.path.ends_with(".php") {
+        return Ok(out);
+    }
+    let Some(app) = app_id_from_path(&file.path) else {
+        return Ok(out);
+    };
+    if !file.source.contains("modules") {
+        return Ok(out);
+    }
+    let tokens = tokenize(&file.source, options)?;
+    let names = Names::default();
+    for at in 0..tokens.len().saturating_sub(2) {
+        options.check(0)?;
+        if syntax::string(&tokens[at].text).as_deref() != Some("modules")
+            || tokens[at + 1].text != "=>"
+        {
             continue;
         }
-        let Some(app) = app_id_from_path(&file.path) else {
+        let start = at + 2;
+        let end = expression_end(&tokens, start);
+        let Ok(Expression::Array(items)) = syntax::expression(&tokens[start..end], &names, options)
+        else {
             continue;
         };
-        if !file.source.contains("modules") {
-            continue;
-        }
-        let tokens = tokenize(&file.source, options)?;
-        let names = Names::default();
-        for at in 0..tokens.len().saturating_sub(2) {
-            options.check(0)?;
-            if syntax::string(&tokens[at].text).as_deref() != Some("modules")
-                || tokens[at + 1].text != "=>"
-            {
-                continue;
-            }
-            let start = at + 2;
-            let end = expression_end(&tokens, start);
-            let Ok(Expression::Array(items)) =
-                syntax::expression(&tokens[start..end], &names, options)
-            else {
-                continue;
-            };
-            for (key, _) in items {
-                if let Some(module) = key {
-                    let id = module.to_ascii_lowercase();
-                    if !id.is_empty() {
-                        out.entry(id).or_default().insert(app.clone());
-                    }
+        for (key, _) in items {
+            if let Some(module) = key {
+                let id = module.to_ascii_lowercase();
+                if !id.is_empty() {
+                    out.entry(id).or_default().insert(app.clone());
                 }
             }
         }
@@ -463,8 +666,10 @@ fn expression_end(tokens: &[crate::plugins::php::tokens::Token], start: usize) -
 fn scan_php_url_refs(
     file: &SourceFile,
     options: &AnalysisOptions,
-    route_ids: &BTreeMap<String, String>,
-    graph: &mut GraphSnapshot,
+    routes: &RouteIndex,
+    nodes: &mut Vec<Node>,
+    edges: &mut Vec<Edge>,
+    local_ids: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let tokens = tokenize(&file.source, options)?;
     let mut i = 0;
@@ -491,11 +696,11 @@ fn scan_php_url_refs(
         let route = first_route_string(&tokens[open + 1..close]);
         if let Some(route) = route {
             let key = normalize_route(&route);
-            if let Some(route_id) = resolve_route_id(route_ids, &key, &file.path) {
+            if let Some(route_id) = routes.resolve(&key, &file.path) {
                 let line = tokens[i].line;
                 let site_id = format!("url_site:{}:{}", file.path, tokens[i].start);
-                if !graph.nodes.iter().any(|n| n.id == site_id) {
-                    graph.nodes.push(Node {
+                if local_ids.insert(site_id.clone()) {
+                    nodes.push(Node {
                         id: site_id.clone(),
                         kind: "url_site".into(),
                         name: route.chars().take(80).collect(),
@@ -514,7 +719,7 @@ fn scan_php_url_refs(
                         trust: 1,
                         revision: 0,
                     });
-                    graph.edges.push(edge(
+                    edges.push(edge(
                         "references",
                         &site_id,
                         Some(route_id),
@@ -552,8 +757,10 @@ fn first_route_string(tokens: &[crate::plugins::php::tokens::Token]) -> Option<S
 
 fn scan_web_url_sites(
     file: &SourceFile,
-    route_ids: &BTreeMap<String, String>,
-    graph: &mut GraphSnapshot,
+    routes: &RouteIndex,
+    nodes: &mut Vec<Node>,
+    edges: &mut Vec<Edge>,
+    local_ids: &mut BTreeSet<String>,
 ) {
     // Quote scanner that skips // and /* */ so apostrophes in comments
     // (common in UA/RU JS like mybonus.js) do not swallow real path strings.
@@ -589,7 +796,7 @@ fn scan_web_url_sites(
             }
             if i > start {
                 if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
-                    maybe_url_site(file, s, start, route_ids, graph);
+                    maybe_url_site(file, s, start, routes, nodes, edges, local_ids);
                 }
             }
             i += 1;
@@ -599,65 +806,20 @@ fn scan_web_url_sites(
     }
 }
 
-fn resolve_route_id(route_ids: &BTreeMap<String, String>, key: &str, path: &str) -> Option<String> {
-    // App from file path wins (Url::to in partner → partner:game/view, not bare module route).
-    if let Some(app) = app_id_from_path(path) {
-        let scoped = format!("{app}:{key}");
-        if let Some(id) = route_ids.get(&scoped) {
-            return Some(id.clone());
-        }
-        // Unique hit among this app's routes with matching suffix.
-        let prefix = format!("{app}:");
-        let mut hits: Vec<&String> = route_ids
-            .keys()
-            .filter(|k| {
-                k.starts_with(&prefix)
-                    && (k.as_str() == scoped.as_str()
-                        || k.ends_with(&format!(":{key}"))
-                        || k.ends_with(&format!("/{key}"))
-                        || k.strip_prefix(&prefix) == Some(key))
-            })
-            .collect();
-        hits.sort();
-        hits.dedup_by_key(|k| route_ids.get(*k));
-        if hits.len() == 1 {
-            return route_ids.get(hits[0]).cloned();
-        }
-        // No app-scoped route — do not fall back to bare module routes from other apps.
-        return None;
-    }
-    if let Some(id) = route_ids.get(key) {
-        return Some(id.clone());
-    }
-    let mut hits: Vec<&String> = route_ids
-        .keys()
-        .filter(|k| {
-            k.as_str() == key
-                || k.ends_with(&format!(":{key}"))
-                || k.ends_with(&format!("/{key}"))
-                || key.ends_with(k.as_str())
-        })
-        .collect();
-    hits.sort();
-    hits.dedup_by_key(|k| route_ids.get(*k));
-    if hits.len() == 1 {
-        return route_ids.get(hits[0]).cloned();
-    }
-    None
-}
-
 fn maybe_url_site(
     file: &SourceFile,
     raw: &str,
     offset: usize,
-    route_ids: &BTreeMap<String, String>,
-    graph: &mut GraphSnapshot,
+    routes: &RouteIndex,
+    nodes: &mut Vec<Node>,
+    edges: &mut Vec<Edge>,
+    local_ids: &mut BTreeSet<String>,
 ) {
     let key = normalize_route(raw);
     if key.is_empty() || key.len() < 3 || !key.contains('/') {
         return;
     }
-    let Some(route_id) = resolve_route_id(route_ids, &key, &file.path) else {
+    let Some(route_id) = routes.resolve(&key, &file.path) else {
         return;
     };
     let line = file.source[..offset.min(file.source.len())]
@@ -666,10 +828,10 @@ fn maybe_url_site(
         .count()
         + 1;
     let site_id = format!("url_site:{}:{offset}", file.path);
-    if graph.nodes.iter().any(|n| n.id == site_id) {
+    if !local_ids.insert(site_id.clone()) {
         return;
     }
-    graph.nodes.push(Node {
+    nodes.push(Node {
         id: site_id.clone(),
         kind: "url_site".into(),
         name: raw.chars().take(80).collect(),
@@ -688,7 +850,7 @@ fn maybe_url_site(
         trust: 1,
         revision: 0,
     });
-    graph.edges.push(edge(
+    edges.push(edge(
         "references",
         &site_id,
         Some(route_id.clone()),

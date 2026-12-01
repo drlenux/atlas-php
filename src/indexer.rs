@@ -180,6 +180,10 @@ impl IndexCoordinator {
             areas: self.config.areas.clone(),
             log: self.log.clone(),
             memory: MemoryBudget::from_limit_mb(self.config.memory_limit_mb),
+            checkpoint_dir: Some(crate::analysis_checkpoint::dir_for_project(
+                &self.config.project_root,
+            )),
+            source_hashes: before.files.clone(),
         };
         let mut diagnostics = Vec::new();
         let mut files = Vec::new();
@@ -318,9 +322,10 @@ impl IndexCoordinator {
             .map(|d| d.path.clone())
             .collect();
         // Nodes from a failed file must not remain: apply_snapshot requires every
-        // node path to be in indexed_paths (successful scope).
+        // node path to be in indexed_paths (successful scope). Keep diagnostics so
+        // parse_error / read_error evidence is still published.
         if !failed.is_empty() {
-            retain_snapshot_paths(&mut snapshot, |path| !failed.contains(path));
+            drop_failed_file_facts(&mut snapshot, &failed);
         }
         let indexed_paths: Vec<_> = files
             .into_iter()
@@ -331,7 +336,11 @@ impl IndexCoordinator {
             .phase("validation", "after_analysis", None, "files");
         // Incremental: only scoped paths must stay stable. An edit outside the
         // publish set must not discard a finished analysis of the changed files.
-        if !sources_stable(&before.files, &discover(&self.config)?.files, scope.as_ref()) {
+        if !sources_stable(
+            &before.files,
+            &discover(&self.config)?.files,
+            scope.as_ref(),
+        ) {
             return Err("source changed during analysis; snapshot not published".into());
         }
         // Prefer plugin chunk spill (occurrences already on disk). Append remaining
@@ -402,6 +411,9 @@ impl IndexCoordinator {
             Ok(_) => {
                 self.published = Some(baseline);
                 self.last_scope = scope;
+                let _ = crate::analysis_checkpoint::clear(
+                    &crate::analysis_checkpoint::dir_for_project(&self.config.project_root),
+                );
                 self.progress.complete();
                 memory_budget::trim_allocator();
             }
@@ -467,6 +479,18 @@ fn retain_snapshot_paths(snapshot: &mut GraphSnapshot, keep: impl Fn(&str) -> bo
     snapshot.diagnostics.retain(|d| keep(&d.path));
     snapshot.edges.retain(|e| keep(&e.span.path));
     snapshot.nodes.retain(|n| keep(&n.span.path));
+    retain_edge_endpoints(snapshot, &produced);
+}
+
+/// Drop nodes/edges from failed paths but keep their diagnostics (parse evidence).
+fn drop_failed_file_facts(snapshot: &mut GraphSnapshot, failed: &BTreeSet<String>) {
+    let produced: BTreeSet<String> = snapshot.nodes.iter().map(|n| n.id.clone()).collect();
+    snapshot.edges.retain(|e| !failed.contains(&e.span.path));
+    snapshot.nodes.retain(|n| !failed.contains(&n.span.path));
+    retain_edge_endpoints(snapshot, &produced);
+}
+
+fn retain_edge_endpoints(snapshot: &mut GraphSnapshot, produced: &BTreeSet<String>) {
     let kept: BTreeSet<String> = snapshot.nodes.iter().map(|n| n.id.clone()).collect();
     snapshot.edges.retain(|edge| {
         let endpoint_ok = |id: &str| kept.contains(id) || !produced.contains(id);
@@ -482,9 +506,7 @@ fn sources_stable(
 ) -> bool {
     match scope {
         None => before == after,
-        Some(scope) => scope
-            .iter()
-            .all(|path| before.get(path) == after.get(path)),
+        Some(scope) => scope.iter().all(|path| before.get(path) == after.get(path)),
     }
 }
 

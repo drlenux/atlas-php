@@ -14,6 +14,8 @@ pub(super) fn enrich_views(
     options
         .progress
         .phase("analysis", "yii2_views", Some(files.len()), "files");
+    let workers = options.workers.min(files.len().max(1)).max(1);
+    options.progress.set_workers(workers);
     let file_paths: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let controller_paths: BTreeMap<String, String> = graph
         .nodes
@@ -39,9 +41,16 @@ pub(super) fn enrich_views(
         .map(|e| e.span.path.clone())
         .collect();
     renders.extend(
-        scan_view_source_renders(files, graph, &controller_paths, &file_paths, options)?
-            .into_iter()
-            .filter(|fact| !flow_render_paths.contains(&fact.path)),
+        scan_view_source_renders(
+            files,
+            graph,
+            &controller_paths,
+            &file_paths,
+            options,
+            workers,
+        )?
+        .into_iter()
+        .filter(|fact| !flow_render_paths.contains(&fact.path)),
     );
     for edge in graph.edges.iter().filter(|e| e.kind == "calls") {
         options.check(graph.nodes.len() + graph.edges.len())?;
@@ -140,14 +149,7 @@ pub(super) fn enrich_views(
             }
             // Always emit provides (controller path). Create view-path variables only
             // when the view is in publish scope — otherwise DB must already hold them.
-            inject_view_params(
-                graph,
-                view_path,
-                &view_id,
-                &fact.params,
-                fact,
-                publish_view,
-            );
+            inject_view_params(graph, view_path, &view_id, &fact.params, fact, publish_view);
         }
     }
     // `$this->layout = 'main'` / writes to layout → layouts/<name>.php owned by controller.
@@ -283,70 +285,90 @@ fn scan_view_source_renders(
     controller_paths: &BTreeMap<String, String>,
     file_paths: &BTreeSet<String>,
     options: &AnalysisOptions,
+    workers: usize,
 ) -> Result<Vec<RenderFact>, String> {
     use crate::plugins::php::tokens::{tokenize, TokenKind};
+    let mut slots: Vec<Option<Result<Vec<RenderFact>, String>>> =
+        files.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let file = &files[position];
+            options.progress.work_started(&file.path);
+            let outcome = (|| {
+                if !(file.path.contains("/views/") || file.path.contains("/themes/")) {
+                    return Ok(Vec::new());
+                }
+                options.check(0)?;
+                let Ok(tokens) = tokenize(&file.source, options) else {
+                    return Ok(Vec::new());
+                };
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i + 4 < tokens.len() {
+                    // $this->render('x' / $this->renderPartial(
+                    let is_this = tokens[i].kind == TokenKind::Variable
+                        && tokens[i].text.eq_ignore_ascii_case("$this");
+                    if !(is_this
+                        && tokens[i + 1].text == "->"
+                        && tokens[i + 2].kind == TokenKind::Ident
+                        && tokens[i + 3].text == "(")
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let method = tokens[i + 2].text.to_ascii_lowercase();
+                    if !RENDER_METHODS.contains(&method.as_str()) {
+                        i += 1;
+                        continue;
+                    }
+                    let arg = &tokens[i + 4];
+                    let Some(view_name) = matches!(arg.kind, TokenKind::String)
+                        .then(|| string_literal_at_start(&arg.text))
+                        .flatten()
+                    else {
+                        i += 1;
+                        continue;
+                    };
+                    let controller = controller_owning_view_file(graph, &file.path)
+                        .or_else(|| controller_from_view_path(&file.path, controller_paths));
+                    let candidates = resolve_view_paths(
+                        &view_name,
+                        &method,
+                        controller.as_deref(),
+                        &file.path,
+                        controller_paths,
+                        file_paths,
+                    );
+                    if candidates.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    out.push(RenderFact {
+                        from: format!("view:{}", file.path),
+                        call_id: format!("view-src:{}:{}:{method}", file.path, arg.line),
+                        path: file.path.clone(),
+                        line: arg.line.max(1),
+                        view_name,
+                        params: Vec::new(),
+                        candidates,
+                        method,
+                        controller,
+                    });
+                    i += 5;
+                }
+                Ok(out)
+            })();
+            options.progress.work_finished(&file.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
     let mut out = Vec::new();
-    for file in files
-        .iter()
-        .filter(|f| f.path.contains("/views/") || f.path.contains("/themes/"))
-    {
-        options.check(out.len())?;
-        let Ok(tokens) = tokenize(&file.source, options) else {
-            continue;
-        };
-        let mut i = 0;
-        while i + 4 < tokens.len() {
-            // $this->render('x' / $this->renderPartial(
-            let is_this = tokens[i].kind == TokenKind::Variable
-                && tokens[i].text.eq_ignore_ascii_case("$this");
-            if !(is_this
-                && tokens[i + 1].text == "->"
-                && tokens[i + 2].kind == TokenKind::Ident
-                && tokens[i + 3].text == "(")
-            {
-                i += 1;
-                continue;
-            }
-            let method = tokens[i + 2].text.to_ascii_lowercase();
-            if !RENDER_METHODS.contains(&method.as_str()) {
-                i += 1;
-                continue;
-            }
-            let arg = &tokens[i + 4];
-            let Some(view_name) = matches!(arg.kind, TokenKind::String)
-                .then(|| string_literal_at_start(&arg.text))
-                .flatten()
-            else {
-                i += 1;
-                continue;
-            };
-            let controller = controller_owning_view_file(graph, &file.path)
-                .or_else(|| controller_from_view_path(&file.path, controller_paths));
-            let candidates = resolve_view_paths(
-                &view_name,
-                &method,
-                controller.as_deref(),
-                &file.path,
-                controller_paths,
-                file_paths,
-            );
-            if candidates.is_empty() {
-                i += 1;
-                continue;
-            }
-            out.push(RenderFact {
-                from: format!("view:{}", file.path),
-                call_id: format!("view-src:{}:{}:{method}", file.path, arg.line),
-                path: file.path.clone(),
-                line: arg.line.max(1),
-                view_name,
-                params: Vec::new(),
-                candidates,
-                method,
-                controller,
-            });
-            i += 5;
-        }
+    for slot in slots {
+        out.extend(slot.expect("yii2 views worker filled its slot")?);
     }
     Ok(out)
 }

@@ -7,7 +7,7 @@ function duration(milliseconds = 0) {
   return `${seconds} с`;
 }
 
-export function indexingView(snapshot = { state: 'waiting' }, online = true) {
+export function indexingView(snapshot = { state: 'waiting' }, online = true, feed = {}) {
   const stages = {
     discovery: [1, 'Поиск файлов'], reading: [2, 'Чтение исходников'],
     analysis: [3, 'Анализ кода'],
@@ -16,7 +16,12 @@ export function indexingView(snapshot = { state: 'waiting' }, online = true) {
   const details = {
     php_parse: 'Разбор PHP', php_graph: 'Построение связей PHP',
     php_flow: 'Анализ функций PHP', php_finalize: 'Завершение анализа PHP',
-    yii2: 'Анализ Yii2',
+    checkpoint_restored: 'Восстановление с checkpoint',
+    yii2: 'Анализ Yii2', yii2_members: 'Члены Yii2', yii2_components: 'Компоненты Yii2',
+    yii2_behaviors: 'Behaviors Yii2', yii2_resolve: 'Разрешение вызовов Yii2',
+    yii2_rules: 'Rules Yii2', yii2_model_attributes: 'Атрибуты моделей',
+    yii2_model_tables: 'Таблицы моделей', yii2_urls: 'Маршруты Yii2',
+    yii2_events: 'События Yii2', yii2_views: 'Представления Yii2', yii2_params: 'params.php',
   };
   const [step, label] = stages[snapshot.stage] || [0, 'Подготовка'];
   const active = snapshot.state === 'running';
@@ -25,15 +30,26 @@ export function indexingView(snapshot = { state: 'waiting' }, online = true) {
   const known = Number.isFinite(snapshot.total) && snapshot.total > 0;
   const percent = !online || failed ? null : complete ? 100 : active && known
     ? Math.min(100, Math.max(0, Math.floor(100 * snapshot.completed / snapshot.total))) : null;
-  const unit = { files: 'файлов', functions: 'функций', items: 'элементов', paths: 'файлов' }[snapshot.unit] || 'элементов';
+  const unit = {
+    files: 'файлов', functions: 'функций', items: 'элементов', paths: 'файлов',
+    classes: 'классов', methods: 'методов', edges: 'рёбер', nodes: 'вершин',
+  }[snapshot.unit] || 'элементов';
   const filesKnown = Number.isFinite(snapshot.files_total) && snapshot.files_total > 0;
   const files = filesKnown
     ? ` · файлов ${Number(snapshot.files_completed || 0).toLocaleString('ru-RU')} / ${Number(snapshot.files_total).toLocaleString('ru-RU')}`
     : '';
+  const pending = Array.isArray(snapshot.pending_paths) ? snapshot.pending_paths.filter(Boolean) : [];
+  const live = Boolean(feed.live);
+  const transport = feed.transport || '';
   return {
     title: !online ? 'Нет связи с индексатором' : failed ? 'Ошибка индексации' : complete ? 'Индекс обновлён'
       : active ? details[snapshot.detail] || label : 'Ожидание индексации',
     stage: online && active ? `Этап ${step} из 5 · ${label}` : '',
+    steps: Object.entries(stages).map(([id, [number, name]]) => ({
+      id, number, name,
+      current: online && active && snapshot.stage === id,
+      done: online && (complete || (active && step > number)),
+    })),
     percent,
     count: !online || failed ? '' : complete ? 'Индексация завершена'
       : active && known ? `${snapshot.completed.toLocaleString('ru-RU')} / ${snapshot.total.toLocaleString('ru-RU')} ${unit}${files} · ${percent}% этапа`
@@ -45,6 +61,10 @@ export function indexingView(snapshot = { state: 'waiting' }, online = true) {
     eta: !online || !active ? '' : Number.isFinite(snapshot.eta_seconds)
       ? `До конца этапа ≈ ${duration(snapshot.eta_seconds * 1000)}` : 'Время до конца этапа пока не оценивается',
     path: online && (active || failed) ? snapshot.current_path || '' : '',
+    pending: online && snapshot.changes_pending ? pending.slice(0, 8) : [],
+    pendingMore: online && snapshot.changes_pending ? Math.max(0, pending.length - 8) : 0,
+    live: online && live ? 'Живой поток' : online && transport === 'http' ? 'Опрос HTTP' : online ? 'Подключение…' : 'Нет связи',
+    liveKind: !online ? 'offline' : live ? 'live' : transport === 'http' ? 'poll' : 'connecting',
     error: online && failed ? snapshot.error || 'Индексация прервана' : '',
     active: online && active,
     failed: failed || !online,

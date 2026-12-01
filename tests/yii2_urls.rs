@@ -392,3 +392,99 @@ $(document).ready(function (e) {
         "app-prefixed convention route"
     );
 }
+
+fn analyze_workers(files: &[(&str, &str)], workers: usize) -> GraphSnapshot {
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, source)| SourceFile {
+            path: (*path).into(),
+            source: (*source).into(),
+        })
+        .collect();
+    code_atlas::plugins::registry()
+        .analyze(
+            &files,
+            &["php".into()],
+            &["yii2".into()],
+            &AnalysisOptions {
+                workers,
+                ..AnalysisOptions::default()
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn yii2_urls_events_views_identical_for_one_and_four_workers() {
+    let files = [
+        (
+            "partner/controllers/GameController.php",
+            r#"<?php
+namespace partner\controllers;
+class GameController {
+  public function actionView($slug) { return $this->render('view', ['slug' => $slug]); }
+}
+"#,
+        ),
+        (
+            "partner/views/game/view.php",
+            r#"<?php echo $slug; $this->render('_card', []);"#,
+        ),
+        ("partner/views/game/_card.php", r#"<?php"#),
+        (
+            "partner/widgets/Link.php",
+            r#"<?php
+namespace partner\widgets;
+use yii\helpers\Url;
+class Link {
+  public function href($slug) { return Url::to(['game/view', 'slug' => $slug]); }
+}
+"#,
+        ),
+        ("partner/web/js/game.js", r#"fetch('/game/view');"#),
+        (
+            "common/components/Pay.php",
+            r#"<?php
+namespace common\components;
+use yii\base\Component;
+class Pay extends Component {
+  public const EVENT_DONE = 'done';
+  public function fire() { $this->trigger(self::EVENT_DONE); }
+}
+"#,
+        ),
+        (
+            "common/events/PayHandler.php",
+            r#"<?php
+namespace common\events;
+use common\components\Pay;
+use yii\base\Event;
+class PayHandler {
+  public static function boot() {
+    Event::on(Pay::class, Pay::EVENT_DONE, [self::class, 'onDone']);
+  }
+  public static function onDone($e) {}
+}
+"#,
+        ),
+        (
+            "yii/base/Component.php",
+            r#"<?php
+namespace yii\base;
+class Component {
+  public function trigger($name, $event = null) {}
+  public static function on($class, $name, $handler) {}
+}
+class Event extends Component {
+  public static function on($class, $name, $handler) {}
+}
+"#,
+        ),
+    ];
+    let one = analyze_workers(&files, 1);
+    let four = analyze_workers(&files, 4);
+    assert_eq!(
+        serde_json::to_value(&one).unwrap(),
+        serde_json::to_value(&four).unwrap()
+    );
+}

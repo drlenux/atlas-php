@@ -116,155 +116,58 @@ impl FrameworkPlugin for Yii2Plugin {
         // Calls that no class, ancestor, descendant or attached behavior declares.
         let mut undeclared_sites: BTreeSet<String> = BTreeSet::new();
         let mut undeclared_locations: BTreeSet<(String, usize)> = BTreeSet::new();
-        for (edge_i, edge) in graph.edges.iter_mut().enumerate() {
-            if edge_i % 1024 == 0 {
-                options.check(
-                    index.classes.len() + index.method_nodes.len() + graph.diagnostics.len(),
-                )?;
-            }
-            if !matches!(edge.kind.as_str(), "calls" | "property_access") || edge.to.is_some() {
-                continue;
-            }
-            let member = edge.metadata["member_name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if !identifier(&member) {
-                continue;
-            }
-            let operation = edge.metadata["operation"]
-                .as_str()
-                .unwrap_or(if edge.kind == "calls" { "call" } else { "read" })
-                .to_owned();
-            let component = component_receiver(edge, options)?;
-            if let Some(name) = component {
-                let components = components.for_path(&edge.span.path, &options.areas);
-                let configured = components.classes.get(&name).cloned().unwrap_or(Classes {
-                    unknown: true,
-                    ..Classes::default()
-                });
-                let mut targets = BTreeSet::new();
-                let mut unknown = configured.unknown || components.unknown;
-                for class in &configured.names {
-                    let methods = if operation == "call" {
-                        index.methods(class, &member)
-                    } else if index.is_yii_object(class) {
-                        index.methods(class, &accessor(&member, &operation))
-                    } else {
-                        vec![]
-                    };
-                    if methods.is_empty() {
-                        unknown = true;
-                    }
-                    targets.extend(methods.into_iter().map(|n| n.id.clone()));
+        let job_indices: Vec<usize> = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                matches!(edge.kind.as_str(), "calls" | "property_access") && edge.to.is_none()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        options
+            .progress
+            .phase("analysis", "yii2_resolve", Some(job_indices.len()), "edges");
+        let workers = options.workers.min(job_indices.len().max(1)).max(1);
+        options
+            .progress
+            .set_workers(workers.min(job_indices.len().max(1)));
+        let mut slots: Vec<Option<Result<Option<EdgeResolution>, String>>> =
+            job_indices.iter().map(|_| None).collect();
+        crate::parallel::try_for_each_mut(
+            &mut slots,
+            workers,
+            || (),
+            |_, position, slot| {
+                let edge_i = job_indices[position];
+                let edge = &graph.edges[edge_i];
+                options.progress.work_started(&edge.span.path);
+                if position % 1024 == 0 {
+                    options.check(
+                        index.classes.len() + index.method_nodes.len() + graph.diagnostics.len(),
+                    )?;
                 }
-                let ambiguous = configured.names.len() != 1 || unknown;
-                apply(edge, targets, ambiguous, &operation, "component");
-                if ambiguous {
-                    let code = if configured.names.is_empty() {
-                        "unknown_component"
-                    } else {
-                        "ambiguous_component"
-                    };
-                    diagnostics.push(diagnostic(
-                        edge,
-                        code,
-                        format!("Yii component {name}: active configuration is not uniquely established"),
-                    ));
-                }
-                continue;
-            }
-            let Some(receiver) = edge.metadata["receiver_class"].as_str().map(str::to_owned) else {
+                let outcome =
+                    resolve_unresolved_edge(edge, &index, &components, &behaviors, options);
+                options.progress.work_finished(&edge.span.path);
+                *slot = Some(outcome);
+                Ok(())
+            },
+        )?;
+        for (position, slot) in slots.into_iter().enumerate() {
+            let Some(resolved) = slot.expect("yii2 resolve worker filled its slot")? else {
                 continue;
             };
-            // `$payment` typed `Payment|null` / `@var Payment|null` — try each class part.
-            let receiver_parts: Vec<String> = receiver
-                .split('|')
-                .map(str::trim)
-                .filter(|p| {
-                    !p.is_empty()
-                        && !matches!(
-                            p.to_ascii_lowercase().as_str(),
-                            "null" | "false" | "true" | "unknown" | "mixed"
-                        )
-                })
-                .map(|p| p.split('<').next().unwrap_or(p).to_owned())
-                .collect();
-            let lookup = if operation == "call" {
-                member.clone()
-            } else {
-                accessor(&member, &operation)
-            };
-            let mut targets: BTreeSet<String> = BTreeSet::new();
-            let mut unknown = false;
-            let mut any_yii = false;
-            for part in &receiver_parts {
-                if !index.is_yii_object(part) {
-                    continue;
-                }
-                any_yii = true;
-                if operation != "call" {
-                    targets.extend(
-                        index
-                            .methods(part, &lookup)
-                            .into_iter()
-                            .map(|n| n.id.clone()),
-                    );
-                }
-                if index.is_a(part, "yii\\base\\Component") {
-                    if let Some(registered) = behaviors.get(&normalize(part)) {
-                        unknown |= registered.unknown;
-                        for behavior in &registered.names {
-                            let methods = index.methods(behavior, &lookup);
-                            if !index.classes.contains_key(&normalize(behavior)) {
-                                unknown = true;
-                            }
-                            targets.extend(methods.into_iter().map(|n| n.id.clone()));
-                        }
-                    }
-                }
+            let edge_i = job_indices[position];
+            graph.edges[edge_i] = resolved.edge;
+            if let Some(diagnostic) = resolved.diagnostic {
+                diagnostics.push(diagnostic);
             }
-            if !any_yii {
-                continue;
+            if let Some(site) = resolved.undeclared_site {
+                undeclared_sites.insert(site);
             }
-            if !targets.is_empty() || unknown {
-                // Property→getter: one `calls` edge (not magic_get+calls) so called_by is unique.
-                if operation == "read" && targets.len() == 1 && !unknown {
-                    let getter = targets.iter().next().cloned().expect("len==1");
-                    let meta = relation_property_call(edge, getter.clone()).metadata;
-                    edge.kind = "calls".into();
-                    edge.to = Some(getter);
-                    edge.metadata = meta;
-                } else {
-                    apply(edge, targets, unknown, &operation, "behavior_or_accessor");
-                    if edge.to.is_none() {
-                        diagnostics.push(diagnostic(
-                            edge,
-                            "ambiguous_yii_member",
-                            format!(
-                                "Yii member {receiver}::{member} has no unique static implementation"
-                            ),
-                        ));
-                    }
-                }
-            } else if operation == "call"
-                && only_component_magic(edge)
-                && edge.metadata["unindexed_ancestor"].is_null()
-                && receiver_parts
-                    .iter()
-                    .all(|part| index.is_yii_object(part) && !index.declared_below(part, &member))
-            {
-                // Component::__call only dispatches to behaviors, and none declares it.
-                edge.metadata["undeclared"] = json!(true);
-                undeclared_sites.insert(edge.from.clone());
-                undeclared_locations.insert((edge.span.path.clone(), edge.span.start_line));
-                diagnostics.push(diagnostic(
-                    edge,
-                    "undeclared_member",
-                    format!(
-                        "Method {receiver}::{member}() is not declared in the class, its ancestors, descendants or behaviors"
-                    ),
-                ));
+            if let Some(loc) = resolved.undeclared_loc {
+                undeclared_locations.insert(loc);
             }
         }
         graph.diagnostics.retain(|d| {
@@ -535,6 +438,9 @@ fn components(files: &[SourceFile], options: &AnalysisOptions) -> Result<AreaCom
     let mut slots: Vec<Option<Result<ComponentDefinitions, String>>> =
         files.iter().map(|_| None).collect();
     let workers = options.workers.min(files.len().max(1)).max(1);
+    options
+        .progress
+        .set_workers(workers.min(files.len().max(1)));
     crate::parallel::try_for_each_mut(
         &mut slots,
         workers,
@@ -709,6 +615,183 @@ fn behavior_classes(
     Ok(result)
 }
 
+struct EdgeResolution {
+    edge: Edge,
+    diagnostic: Option<Diagnostic>,
+    undeclared_site: Option<String>,
+    undeclared_loc: Option<(String, usize)>,
+}
+
+fn resolve_unresolved_edge(
+    edge: &Edge,
+    index: &Index<'_>,
+    components: &AreaComponents,
+    behaviors: &BTreeMap<String, Classes>,
+    options: &AnalysisOptions,
+) -> Result<Option<EdgeResolution>, String> {
+    let member = edge.metadata["member_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if !identifier(&member) {
+        return Ok(None);
+    }
+    let operation = edge.metadata["operation"]
+        .as_str()
+        .unwrap_or(if edge.kind == "calls" { "call" } else { "read" })
+        .to_owned();
+    let mut edge = edge.clone();
+    let component = component_receiver(&edge, options)?;
+    if let Some(name) = component {
+        let components = components.for_path(&edge.span.path, &options.areas);
+        let configured = components.classes.get(&name).cloned().unwrap_or(Classes {
+            unknown: true,
+            ..Classes::default()
+        });
+        let mut targets = BTreeSet::new();
+        let mut unknown = configured.unknown || components.unknown;
+        for class in &configured.names {
+            let methods = if operation == "call" {
+                index.methods(class, &member)
+            } else if index.is_yii_object(class) {
+                index.methods(class, &accessor(&member, &operation))
+            } else {
+                vec![]
+            };
+            if methods.is_empty() {
+                unknown = true;
+            }
+            targets.extend(methods.into_iter().map(|n| n.id.clone()));
+        }
+        let ambiguous = configured.names.len() != 1 || unknown;
+        apply(&mut edge, targets, ambiguous, &operation, "component");
+        let note = if ambiguous {
+            let code = if configured.names.is_empty() {
+                "unknown_component"
+            } else {
+                "ambiguous_component"
+            };
+            Some(diagnostic(
+                &edge,
+                code,
+                format!("Yii component {name}: active configuration is not uniquely established"),
+            ))
+        } else {
+            None
+        };
+        return Ok(Some(EdgeResolution {
+            edge,
+            diagnostic: note,
+            undeclared_site: None,
+            undeclared_loc: None,
+        }));
+    }
+    let Some(receiver) = edge.metadata["receiver_class"].as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let receiver_parts: Vec<String> = receiver
+        .split('|')
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty()
+                && !matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "null" | "false" | "true" | "unknown" | "mixed"
+                )
+        })
+        .map(|p| p.split('<').next().unwrap_or(p).to_owned())
+        .collect();
+    let lookup = if operation == "call" {
+        member.clone()
+    } else {
+        accessor(&member, &operation)
+    };
+    let mut targets: BTreeSet<String> = BTreeSet::new();
+    let mut unknown = false;
+    let mut any_yii = false;
+    for part in &receiver_parts {
+        if !index.is_yii_object(part) {
+            continue;
+        }
+        any_yii = true;
+        if operation != "call" {
+            targets.extend(
+                index
+                    .methods(part, &lookup)
+                    .into_iter()
+                    .map(|n| n.id.clone()),
+            );
+        }
+        if index.is_a(part, "yii\\base\\Component") {
+            if let Some(registered) = behaviors.get(&normalize(part)) {
+                unknown |= registered.unknown;
+                for behavior in &registered.names {
+                    let methods = index.methods(behavior, &lookup);
+                    if !index.classes.contains_key(&normalize(behavior)) {
+                        unknown = true;
+                    }
+                    targets.extend(methods.into_iter().map(|n| n.id.clone()));
+                }
+            }
+        }
+    }
+    if !any_yii {
+        return Ok(None);
+    }
+    let mut note = None;
+    let mut undeclared_site = None;
+    let mut undeclared_loc = None;
+    if !targets.is_empty() || unknown {
+        if operation == "read" && targets.len() == 1 && !unknown {
+            let getter = targets.iter().next().cloned().expect("len==1");
+            let meta = relation_property_call(&edge, getter.clone()).metadata;
+            edge.kind = "calls".into();
+            edge.to = Some(getter);
+            edge.metadata = meta;
+        } else {
+            apply(
+                &mut edge,
+                targets,
+                unknown,
+                &operation,
+                "behavior_or_accessor",
+            );
+            if edge.to.is_none() {
+                note = Some(diagnostic(
+                    &edge,
+                    "ambiguous_yii_member",
+                    format!("Yii member {receiver}::{member} has no unique static implementation"),
+                ));
+            }
+        }
+    } else if operation == "call"
+        && only_component_magic(&edge)
+        && edge.metadata["unindexed_ancestor"].is_null()
+        && receiver_parts
+            .iter()
+            .all(|part| index.is_yii_object(part) && !index.declared_below(part, &member))
+    {
+        edge.metadata["undeclared"] = json!(true);
+        undeclared_site = Some(edge.from.clone());
+        undeclared_loc = Some((edge.span.path.clone(), edge.span.start_line));
+        note = Some(diagnostic(
+            &edge,
+            "undeclared_member",
+            format!(
+                "Method {receiver}::{member}() is not declared in the class, its ancestors, descendants or behaviors"
+            ),
+        ));
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(EdgeResolution {
+        edge,
+        diagnostic: note,
+        undeclared_site,
+        undeclared_loc,
+    }))
+}
+
 fn component_receiver(edge: &Edge, options: &AnalysisOptions) -> Result<Option<String>, String> {
     let root = edge.metadata["receiver_root_class"]
         .as_str()
@@ -860,113 +943,147 @@ fn rules_validator_edges(
     graph: &GraphSnapshot,
     options: &AnalysisOptions,
 ) -> Result<Vec<Edge>, String> {
-    options
-        .progress
-        .phase("analysis", "yii2_rules", Some(files.len()), "files");
-    let mut out: Vec<Edge> = Vec::new();
     let rules_methods: Vec<&Node> = graph
         .nodes
         .iter()
         .filter(|n| n.kind == "method" && n.name.eq_ignore_ascii_case("rules"))
         .collect();
-    for rules in rules_methods {
-        options.check(graph.nodes.len() + graph.edges.len() + out.len())?;
-        let Some((owner, _)) = rules.qualified_name.rsplit_once("::") else {
-            continue;
-        };
-        let body = method_source(rules, files);
-        if body.is_empty() || (!body.contains('\'') && !body.contains('"')) {
-            continue;
-        }
-        let tokens = match syntax::fragment(&body, options) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let mut i = 0;
-        while i < tokens.len() {
-            // string validator name as array value: …, 'validateLadder', …
-            if tokens[i].kind == TokenKind::String {
-                let Some(name) = string_token(&tokens[i].text) else {
-                    i += 1;
-                    continue;
-                };
-                if !identifier(&name) || name.eq_ignore_ascii_case("rules") {
-                    i += 1;
-                    continue;
-                }
-                // Built-in validators / types — skip obvious non-methods.
-                if matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "required"
-                        | "string"
-                        | "integer"
-                        | "number"
-                        | "boolean"
-                        | "email"
-                        | "url"
-                        | "date"
-                        | "datetime"
-                        | "time"
-                        | "safe"
-                        | "unique"
-                        | "exist"
-                        | "compare"
-                        | "in"
-                        | "match"
-                        | "filter"
-                        | "trim"
-                        | "default"
-                        | "captcha"
-                        | "file"
-                        | "image"
-                        | "each"
-                        | "ip"
-                ) {
-                    i += 1;
-                    continue;
-                }
-                let targets = index.methods(owner, &name);
-                if targets.is_empty() {
-                    i += 1;
-                    continue;
-                }
-                let line = tokens[i].line;
-                // Token lines are 1-based within method body text (after `{`).
-                let abs_line =
-                    method_body_start_line(rules, files).saturating_add(line.saturating_sub(1));
-                for target in targets {
-                    let edge_id = format!("edge:calls:rules:{}:{}:{abs_line}", rules.id, target.id);
-                    if out.iter().any(|e: &Edge| e.id == edge_id)
-                        || graph.edges.iter().any(|e| e.id == edge_id)
-                    {
-                        continue;
-                    }
-                    out.push(Edge {
-                        id: edge_id,
-                        kind: "calls".into(),
-                        from: rules.id.clone(),
-                        to: Some(target.id.clone()),
-                        span: crate::domain::SourceSpan {
-                            path: rules.span.path.clone(),
-                            start_line: abs_line,
-                            end_line: abs_line,
-                        },
-                        metadata: json!({
-                            "framework": "yii2",
-                            "framework_evidence": "rules_validator",
-                            "member_name": name,
-                            "operation": "call",
-                            "resolution": "resolved",
-                            "expression": format!("rules → {name}"),
-                            "receiver_class": owner,
-                        }),
-                        trust: 1,
-                        revision: 0,
-                    });
-                }
+    options.progress.phase(
+        "analysis",
+        "yii2_rules",
+        Some(rules_methods.len()),
+        "methods",
+    );
+    let workers = options.workers.min(rules_methods.len().max(1)).max(1);
+    options
+        .progress
+        .set_workers(workers.min(rules_methods.len().max(1)));
+    let mut slots: Vec<Option<Result<Vec<Edge>, String>>> =
+        rules_methods.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let rules = rules_methods[position];
+            options.progress.work_started(&rules.span.path);
+            let outcome = rules_edges_for_method(index, files, graph, options, rules);
+            options.progress.work_finished(&rules.span.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
+    let mut out = Vec::new();
+    for slot in slots {
+        out.extend(slot.expect("yii2 rules worker filled its slot")?);
+    }
+    Ok(out)
+}
+
+fn rules_edges_for_method(
+    index: &Index,
+    files: &[SourceFile],
+    graph: &GraphSnapshot,
+    options: &AnalysisOptions,
+    rules: &Node,
+) -> Result<Vec<Edge>, String> {
+    let mut out: Vec<Edge> = Vec::new();
+    options.check(graph.nodes.len() + graph.edges.len())?;
+    let Some((owner, _)) = rules.qualified_name.rsplit_once("::") else {
+        return Ok(out);
+    };
+    let body = method_source(rules, files);
+    if body.is_empty() || (!body.contains('\'') && !body.contains('"')) {
+        return Ok(out);
+    }
+    let tokens = match syntax::fragment(&body, options) {
+        Ok(t) => t,
+        Err(_) => return Ok(out),
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        // string validator name as array value: …, 'validateLadder', …
+        if tokens[i].kind == TokenKind::String {
+            let Some(name) = string_token(&tokens[i].text) else {
+                i += 1;
+                continue;
+            };
+            if !identifier(&name) || name.eq_ignore_ascii_case("rules") {
+                i += 1;
+                continue;
             }
-            i += 1;
+            // Built-in validators / types — skip obvious non-methods.
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "required"
+                    | "string"
+                    | "integer"
+                    | "number"
+                    | "boolean"
+                    | "email"
+                    | "url"
+                    | "date"
+                    | "datetime"
+                    | "time"
+                    | "safe"
+                    | "unique"
+                    | "exist"
+                    | "compare"
+                    | "in"
+                    | "match"
+                    | "filter"
+                    | "trim"
+                    | "default"
+                    | "captcha"
+                    | "file"
+                    | "image"
+                    | "each"
+                    | "ip"
+            ) {
+                i += 1;
+                continue;
+            }
+            let targets = index.methods(owner, &name);
+            if targets.is_empty() {
+                i += 1;
+                continue;
+            }
+            let line = tokens[i].line;
+            // Token lines are 1-based within method body text (after `{`).
+            let abs_line =
+                method_body_start_line(rules, files).saturating_add(line.saturating_sub(1));
+            for target in targets {
+                let edge_id = format!("edge:calls:rules:{}:{}:{abs_line}", rules.id, target.id);
+                if out.iter().any(|e: &Edge| e.id == edge_id)
+                    || graph.edges.iter().any(|e| e.id == edge_id)
+                {
+                    continue;
+                }
+                out.push(Edge {
+                    id: edge_id,
+                    kind: "calls".into(),
+                    from: rules.id.clone(),
+                    to: Some(target.id.clone()),
+                    span: crate::domain::SourceSpan {
+                        path: rules.span.path.clone(),
+                        start_line: abs_line,
+                        end_line: abs_line,
+                    },
+                    metadata: json!({
+                        "framework": "yii2",
+                        "framework_evidence": "rules_validator",
+                        "member_name": name,
+                        "operation": "call",
+                        "resolution": "resolved",
+                        "expression": format!("rules → {name}"),
+                        "receiver_class": owner,
+                    }),
+                    trust: 1,
+                    revision: 0,
+                });
+            }
         }
+        i += 1;
     }
     Ok(out)
 }

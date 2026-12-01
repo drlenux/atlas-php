@@ -228,7 +228,7 @@ impl Config {
             analysis_timeout_secs: env.number("ATLAS_ANALYSIS_TIMEOUT_SECS", 900, 1, 3600)?,
             cpu_limit,
             index_workers,
-            memory_limit_mb: env.number("ATLAS_MEMORY_LIMIT_MB", 1024, 64, 1_048_576)?,
+            memory_limit_mb: env.number("ATLAS_MEMORY_LIMIT_MB", 4096, 64, 1_048_576)?,
             max_context_nodes: env.number("ATLAS_MAX_CONTEXT_NODES", 100, 1, 10_000)? as usize,
             max_context_depth: env.number("ATLAS_MAX_CONTEXT_DEPTH", 3, 0, 20)? as usize,
             max_request_bytes: env.number("ATLAS_MAX_REQUEST_BYTES", 1_048_576, 1024, 16_777_216)?

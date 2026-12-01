@@ -2,6 +2,7 @@
 use crate::{domain::GraphSnapshot, memory_budget::MemoryBudget};
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,6 +34,10 @@ pub struct AnalysisOptions {
     pub log: crate::logging::AtlasLog,
     /// In-process RSS/cgroup budget (`ATLAS_MEMORY_LIMIT_MB`); `0` disables.
     pub memory: MemoryBudget,
+    /// When set, language analysis may resume from `project/.atlas/checkpoint`.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Discovery `path → MD5` used to validate a checkpoint corpus.
+    pub source_hashes: BTreeMap<String, String>,
 }
 
 /// Context of an incremental rebuild. A language plugin that supports it analyzes
@@ -98,6 +103,8 @@ impl Default for AnalysisOptions {
             areas: Vec::new(),
             log: crate::logging::AtlasLog::default(),
             memory: MemoryBudget::default(),
+            checkpoint_dir: None,
+            source_hashes: BTreeMap::new(),
         }
     }
 }

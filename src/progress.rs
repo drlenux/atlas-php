@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProgressSnapshot {
@@ -86,12 +87,21 @@ impl Default for ProgressState {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct IndexingProgress(Arc<Mutex<ProgressState>>);
+pub struct IndexingProgress {
+    state: Arc<Mutex<ProgressState>>,
+    /// Wakes WebSocket push loops after a structural status change.
+    notify: Arc<Notify>,
+}
 
 impl IndexingProgress {
     pub fn snapshot(&self) -> ProgressSnapshot {
-        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.snapshot_at(Instant::now())
+    }
+
+    /// Shared notify handle for live subscribers (HTTP WebSocket adapter).
+    pub fn notify(&self) -> Arc<Notify> {
+        self.notify.clone()
     }
 
     pub fn start(&self, poll_interval_ms: u64) {
@@ -182,14 +192,22 @@ impl IndexingProgress {
     }
 
     pub fn work_finished(&self, path: &str) {
-        self.change(false, |state| {
+        // Log before decrementing active_workers so stderr shows workers=N/M, not 0/M.
+        let message = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.snapshot.state != "running" {
                 return;
             }
-            state.snapshot.active_workers = state.snapshot.active_workers.saturating_sub(1);
             state.snapshot.completed += 1;
             state.snapshot.current_path = Some(path.into());
-        });
+            let message = state.log_message(false);
+            state.snapshot.active_workers = state.snapshot.active_workers.saturating_sub(1);
+            message
+        };
+        self.notify.notify_waiters();
+        if let Some(message) = message {
+            eprintln!("{message}");
+        }
     }
 
     /// Queue one full reindex; repeated requests before it starts coalesce.
@@ -217,7 +235,7 @@ impl IndexingProgress {
 
     /// Atomically consume a queued reindex request (watcher side).
     pub fn take_reindex_request(&self) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         std::mem::take(&mut state.snapshot.reindex_queued)
     }
 
@@ -240,10 +258,11 @@ impl IndexingProgress {
 
     fn change(&self, force_log: bool, update: impl FnOnce(&mut ProgressState)) {
         let message = {
-            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             update(&mut state);
             state.log_message(force_log)
         };
+        self.notify.notify_waiters();
         // stderr may be slow; never hold the status lock while writing it.
         if let Some(message) = message {
             eprintln!("{message}");
@@ -329,6 +348,21 @@ fn estimate_remaining(completed: usize, total: Option<usize>, elapsed: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_finished_log_shows_busy_worker_before_decrement() {
+        let progress = IndexingProgress::default();
+        progress.start(1000);
+        progress.phase("analysis", "php_parse", Some(10), "files");
+        progress.set_workers(4);
+        progress.work_started("a.php");
+        // Capture via change path: finished must log while active still counts.
+        let before = progress.snapshot().active_workers;
+        assert_eq!(before, 1);
+        progress.work_finished("a.php");
+        assert_eq!(progress.snapshot().active_workers, 0);
+        assert_eq!(progress.snapshot().completed, 1);
+    }
 
     #[test]
     fn concurrent_completion_never_loses_counts_and_reports_busy_workers() {

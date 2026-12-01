@@ -47,7 +47,7 @@ services:
       ATLAS_REVIEW_TOKEN: ${ATLAS_REVIEW_TOKEN:?Set a different ATLAS_REVIEW_TOKEN in .env}
       ATLAS_CPU_LIMIT: ${ATLAS_CPU_LIMIT:-1}
       ATLAS_INDEX_WORKERS: ${ATLAS_INDEX_WORKERS:-0}
-      ATLAS_MEMORY_LIMIT_MB: ${ATLAS_MEMORY_LIMIT_MB:-1024}
+      ATLAS_MEMORY_LIMIT_MB: ${ATLAS_MEMORY_LIMIT_MB:-4096}
       ATLAS_ALLOWED_ORIGINS: '${ATLAS_ALLOWED_ORIGINS:-["http://localhost:${ATLAS_HOST_PORT:-8080}","http://127.0.0.1:${ATLAS_HOST_PORT:-8080}"]}'
     volumes:
       - type: bind
@@ -65,7 +65,7 @@ services:
     ports:
       - "127.0.0.1:${ATLAS_HOST_PORT:-8080}:8080"
     cpus: ${ATLAS_CPU_LIMIT:-1}
-    mem_limit: ${ATLAS_MEMORY_LIMIT_MB:-1024}m
+    mem_limit: ${ATLAS_MEMORY_LIMIT_MB:-4096}m
     stop_grace_period: 30s
 
 volumes:

@@ -1,4 +1,5 @@
 //! Code Atlas: application services and infrastructure adapters.
+pub mod analysis_checkpoint;
 pub mod analyzer;
 pub mod config;
 pub(crate) mod diagnostics_log;

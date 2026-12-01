@@ -55,11 +55,13 @@
           <h2 id="indexing-title">Ход индексации</h2>
         </div>
         <div class="indexing-actions">
+          <span id="indexing-live" class="live-chip muted" hidden></span>
           <span id="indexing-stage" class="stage-chip muted"></span>
           <button id="reindex" class="button secondary" type="button" disabled>Переиндексировать</button>
           <button id="reset-atlas" class="button danger" type="button" disabled>Удалить граф</button>
         </div>
       </div>
+      <ol id="indexing-steps" class="indexing-steps" aria-label="Этапы индексации" hidden></ol>
       <p id="indexing-count" class="indexing-count" role="status" aria-live="polite">Подключитесь, чтобы увидеть прогресс.</p>
       <progress id="indexing-progress" max="100" aria-label="Прогресс текущего этапа индексации" hidden></progress>
       <div class="indexing-timing">
@@ -68,6 +70,7 @@
         <span id="indexing-eta"></span>
       </div>
       <p id="indexing-path" class="indexing-path" hidden></p>
+      <ul id="indexing-pending" class="indexing-pending" hidden></ul>
       <p id="indexing-error" class="indexing-error" role="status" hidden></p>
     </section>
 

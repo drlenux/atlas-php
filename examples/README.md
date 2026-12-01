@@ -19,21 +19,24 @@ examples/install-agent-hints.sh /path/to/slotor
 Скрипт копирует хук и skill, создаёт `.claude/settings.json` и `.cursor/hooks.json`
 **только если их нет** (иначе печатает, что слить вручную). Код slotor не трогает.
 Дальше нужен только MCP-сервер: [mcp.json.example](mcp.json.example) → `.mcp.json`
-проекта (токен `ATLAS_AGENT_TOKEN` из `.env`). Новые `instructions`/описания появятся
+проекта (токен `ATLAS_AGENT_TOKEN` из `.env`); для Codex и Cursor — [docs/mcp-clients.md](../docs/mcp-clients.md). Новые `instructions`/описания появятся
 после пересборки и перезапуска образа Atlas.
 
 ## Вручную
 
 1. `cp examples/hooks/php-search-hint.sh <slotor>/.atlas/hooks/ && chmod +x <slotor>/.atlas/hooks/php-search-hint.sh`
-2. Claude Code: слить [claude-settings.hooks.json](claude-settings.hooks.json) в
+2. `cp examples/atlas-grep.py <slotor>/.atlas/ && chmod +x <slotor>/.atlas/atlas-grep.py` —
+   CLI с синтаксисом grep, внутри `atlas_search` + `withGrep=true` (нужны `ATLAS_AGENT_TOKEN`
+   и `ATLAS_HOST_PORT` / `ATLAS_URL`).
+3. Claude Code: слить [claude-settings.hooks.json](claude-settings.hooks.json) в
    `<slotor>/.claude/settings.json` (ключ `hooks.PreToolUse`).
    `additionalContext` у PreToolUse нужен Claude Code ≥ 2.1.9; на старых версиях подсказка
    агенту не видна — используйте `ATLAS_HOOK_MODE=block`.
-3. Cursor: [cursor-hooks.json](cursor-hooks.json) → `<slotor>/.cursor/hooks.json`
+4. Cursor: [cursor-hooks.json](cursor-hooks.json) → `<slotor>/.cursor/hooks.json`
    (событие `beforeShellExecution`; формат ответа Cursor проверен только по документации).
-4. `cp -R examples/skills/atlas-navigation <slotor>/.claude/skills/`
+5. `cp -R examples/skills/atlas-navigation <slotor>/.claude/skills/`
 
-`.atlas/` уже исключён из индексации и grep, поэтому хук не попадёт в граф.
+`.atlas/` уже исключён из индексации и grep, поэтому хук и `atlas-grep.py` не попадут в граф.
 
 ## Поведение хука
 

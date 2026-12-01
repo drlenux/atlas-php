@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createIndexingPoller } from './indexing.mjs';
+import { createIndexingFeed, createIndexingPoller } from './indexing.mjs';
 
 function scheduler() {
   const tasks = new Map();
@@ -89,4 +89,52 @@ test('rejected credentials stop polling until a new connection', async () => {
   });
   await poller.start();
   assert.equal(timers.tasks.size, 0);
+});
+
+test('websocket feed pushes snapshots and falls back to HTTP poll after close', async () => {
+  const timers = scheduler();
+  const updates = [];
+  let socket;
+  let polls = 0;
+  const feed = createIndexingFeed({
+    ...timers,
+    socketUrl: () => 'ws://atlas/test',
+    WebSocketImpl: function MockWebSocket() {
+      socket = { onopen: null, onmessage: null, onerror: null, onclose: null, close() {} };
+      return socket;
+    },
+    request: async () => { polls++; return { state: 'running', poll_interval_ms: 1000 }; },
+    update: (data, error, meta) => updates.push({ data, error, meta }),
+  });
+  feed.start();
+  socket.onopen();
+  assert.equal(updates.at(-1).meta.live, true);
+  socket.onmessage({ data: JSON.stringify({ state: 'running', stage: 'analysis', detail: 'yii2_urls' }) });
+  assert.equal(updates.at(-1).data.detail, 'yii2_urls');
+  socket.onclose({ code: 1006 });
+  assert.equal(updates.at(-1).meta.live, false);
+  assert.equal(polls, 1);
+  feed.stop();
+});
+
+test('websocket unauthorized close does not start HTTP fallback', async () => {
+  const timers = scheduler();
+  let polls = 0;
+  let socket;
+  const feed = createIndexingFeed({
+    ...timers,
+    socketUrl: () => 'ws://atlas/test',
+    WebSocketImpl: function MockWebSocket() {
+      socket = { onopen: null, onmessage: null, onerror: null, onclose: null, close() {} };
+      return socket;
+    },
+    request: async () => { polls++; return { state: 'waiting' }; },
+    update: () => {},
+  });
+  feed.start();
+  socket.onopen();
+  socket.onclose({ code: 1008 });
+  assert.equal(polls, 0);
+  assert.equal(timers.tasks.size, 0);
+  feed.stop();
 });

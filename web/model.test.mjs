@@ -35,6 +35,20 @@ test('parallel indexing exposes busy and available worker counts', () => {
   assert.equal(indexingView({ state: 'running', workers: 4 }, false).workers, '');
 });
 
+test('yii2 and checkpoint details are labeled and pending paths surface', () => {
+  const view = indexingView({
+    state: 'running', stage: 'analysis', detail: 'yii2_urls', unit: 'files',
+    completed: 10, total: 100, changes_pending: true,
+    pending_paths: ['a.php', 'b.php', 'c.php'],
+  }, true, { live: true, transport: 'ws' });
+  assert.equal(view.title, 'Маршруты Yii2');
+  assert.equal(view.live, 'Живой поток');
+  assert.equal(view.liveKind, 'live');
+  assert.deepEqual(view.pending, ['a.php', 'b.php', 'c.php']);
+  assert.ok(view.steps.some(step => step.id === 'analysis' && step.current));
+  assert.match(indexingView({ state: 'running', detail: 'checkpoint_restored' }).title, /checkpoint/i);
+});
+
 test('unknown work, failures and lost connection never claim completion or a live ETA', () => {
   const running = { state: 'running', stage: 'publishing', completed: 0, total: null, elapsed_ms: 5000, eta_seconds: null };
   assert.equal(indexingView(running).percent, null);

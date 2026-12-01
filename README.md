@@ -39,7 +39,7 @@ docker compose logs -f atlas
 
 Чтобы агент «без указаний» реально вызывал Atlas (soft-хук, skill, `instructions`): [examples/README.md](examples/README.md), установка — `examples/install-agent-hints.sh /path/to/project`.
 
-Для агента: шаблон MCP-сервера — [examples/mcp.json.example](examples/mcp.json.example); skill навигации — [examples/skills/atlas-navigation/](examples/skills/atlas-navigation/) (`SKILL.md` + `reference.md`; скопируйте каталог в `.claude/skills/atlas-navigation/` исследуемого проекта).
+Подключение MCP к Claude Code, Codex и Cursor (HTTP и stdio, проверка) — [docs/mcp-clients.md](docs/mcp-clients.md). Для агента: шаблон MCP-сервера — [examples/mcp.json.example](examples/mcp.json.example); skill навигации — [examples/skills/atlas-navigation/](examples/skills/atlas-navigation/) (`SKILL.md` + `reference.md`; скопируйте каталог в `.claude/skills/atlas-navigation/` исследуемого проекта).
 
 Первичная индексация запускается автоматически. Доступность HTTP и успешный healthcheck ещё не означают готовность графа: дождитесь завершения публикации в панели или сообщения `100% committed` в логах.
 
@@ -108,7 +108,7 @@ areas:
 | `ATLAS_DATABASE_URL` | Подключение приложения к `atlas-db`: URI или libpq conninfo. В Compose по умолчанию `host=atlas-db connect_timeout=5`; `PGUSER`/`PGPASSWORD`/`PGDATABASE` задаются рядом. |
 | `ATLAS_PROJECT_ROOT`, `ATLAS_BIND` | Корень внутри процесса и адрес HTTP. Compose задаёт `/project` и `0.0.0.0:8080`; локальный bind по умолчанию `127.0.0.1:8080`. |
 | `ATLAS_AGENT_TOKEN`, `ATLAS_REVIEW_TOKEN` | Обязательные непустые разные токены MCP и reviewer API. |
-| `ATLAS_CPU_LIMIT`, `ATLAS_MEMORY_LIMIT_MB` | `1` CPU и `1024` MiB по умолчанию для сервиса `atlas`. `ATLAS_DB_MEMORY_LIMIT_MB` — отдельно для Postgres. |
+| `ATLAS_CPU_LIMIT`, `ATLAS_MEMORY_LIMIT_MB` | `1` CPU и `4096` MiB по умолчанию для сервиса `atlas`. `ATLAS_DB_MEMORY_LIMIT_MB` — отдельно для Postgres. |
 | `ATLAS_INDEX_WORKERS` | `0`: автоматически `ceil(ATLAS_CPU_LIMIT)` в пределах 1..32; 1..32 — явное число рабочих потоков. |
 | `ATLAS_ALLOWED_ORIGINS` | JSON-массив разрешённых HTTP(S) origins. Compose подставляет localhost и 127.0.0.1 с внешним портом; для reverse proxy задайте реальные origins. |
 
@@ -127,12 +127,14 @@ Watcher опрашивает содержимое файлов и ждёт `debo
 Панель показывает этап, текущие файлы, счётчики, занятые потоки, прошедшее время и очередь следующего запуска. Процент и ETA относятся к текущему этапу. При неизвестном объёме работ процент отсутствует. Успех фиксируется после транзакционной публикации. При ошибке предыдущий опубликованный граф сохраняется.
 
 - «Переиндексировать» — `POST /api/reindex` с reviewer-токеном: ставит полный проход в очередь. Повторные запросы объединяются; запрос во время работы ставит следующий проход. Требуется работающий `serve`.
-- Состояние — `GET /api/indexing` с reviewer-токеном, включая `reindex_queued`.
+- Состояние — `GET /api/indexing` или живой поток `GET /api/indexing/ws` (reviewer-токен; в браузере `?token=`), включая `reindex_queued`.
 - «Удалить граф» — `POST /api/atlas/reset` с reviewer-токеном и `{"confirm":"reset"}`: удаляет граф, диагностики, исправления, подтверждения, аналитику и время индексации; ставит полный проход в очередь. Эти сведения восстановить переиндексацией нельзя, кроме автоматически вычисляемого графа.
 
 Для обновления самого приложения нужен новый образ: HTML/CSS/JS встроены в бинарник. Перезапуск старого образа не обновляет код. Порядок сборки, установки, обновления и резервного копирования — [docs/distribution.md](docs/distribution.md). Named volume содержит также ручные знания и историю; удаление volume не является обычным шагом обновления.
 
 ## Подключение MCP
+
+Настройка клиентов (Claude Code, Codex, Cursor) — [docs/mcp-clients.md](docs/mcp-clients.md).
 
 HTTP и stdio используют общий JSON-RPC адаптер с закреплённой версией `2025-11-25`. HTTP принимает один JSON-RPC объект на POST, возвращает JSON; уведомления получают HTTP 202. GET-поток SSE не реализован.
 

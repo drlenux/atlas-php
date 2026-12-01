@@ -10,7 +10,10 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Path, Query, Request, State,
+    },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -25,7 +28,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const MCP_VERSION: &str = "2025-11-25";
@@ -167,6 +170,7 @@ pub fn router(service: Arc<Mutex<AtlasService>>, config: HttpConfig) -> Router {
         .route("/api/reviews/:id/decision", post(review_decision))
         .route("/api/analytics", get(analytics))
         .route("/api/indexing", get(indexing))
+        .route("/api/indexing/ws", get(indexing_ws))
         .route("/api/meta", get(meta))
         .route("/api/reindex", post(reindex))
         .route("/api/atlas/reset", post(reset_atlas))
@@ -228,6 +232,78 @@ async fn indexing(State(state): State<HttpState>) -> Json<crate::progress::Progr
     Json(state.progress.snapshot())
 }
 
+/// Live indexing snapshots for the review UI. Auth: Bearer or `?token=` (browsers).
+async fn indexing_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<HttpState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| indexing_ws_session(socket, state))
+}
+
+async fn indexing_ws_session(mut socket: WebSocket, state: HttpState) {
+    let notify = state.progress.notify();
+    let mut last = String::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    if !push_indexing_snapshot(&mut socket, &state, &mut last).await {
+        return;
+    }
+    loop {
+        tokio::select! {
+            _ = notify.notified() => {
+                // Coalesce bursty indexer updates into one frame.
+                let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                    loop {
+                        notify.notified().await;
+                    }
+                })
+                .await;
+                if !push_indexing_snapshot(&mut socket, &state, &mut last).await {
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                if !push_indexing_snapshot(&mut socket, &state, &mut last).await {
+                    return;
+                }
+            }
+            message = socket.recv() => {
+                match message {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => return,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn push_indexing_snapshot(
+    socket: &mut WebSocket,
+    state: &HttpState,
+    last: &mut String,
+) -> bool {
+    let Ok(body) = serde_json::to_string(&state.progress.snapshot()) else {
+        return false;
+    };
+    if body == *last {
+        return true;
+    }
+    *last = body.clone();
+    socket.send(Message::Text(body)).await.is_ok()
+}
+
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
 async fn guard(State(state): State<HttpState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let token = if path == "/mcp" {
@@ -255,12 +331,27 @@ async fn guard(State(state): State<HttpState>, request: Request, next: Next) -> 
                     .into_response();
             }
         }
-        let provided = request
+        let bearer = request
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
             .unwrap_or("");
+        // WebSocket from browsers cannot set Authorization; allow ?token= on the live feed only.
+        let query_token = if path == "/api/indexing/ws" {
+            request
+                .uri()
+                .query()
+                .and_then(|q| query_param(q, "token"))
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        let provided = if !bearer.is_empty() {
+            bearer
+        } else {
+            query_token
+        };
         if !same_token(provided, expected) {
             return (
                 StatusCode::UNAUTHORIZED,

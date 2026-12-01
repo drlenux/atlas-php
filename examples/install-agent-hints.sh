@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs the Code Atlas agent hints into a consumer project (never edits its code):
 #   .atlas/hooks/php-search-hint.sh   soft PreToolUse hook
+#   .atlas/atlas-grep.py              grep CLI → atlas_search withGrep=true
 #   .claude/skills/atlas-navigation/  navigation skill
 #   .claude/settings.json             hook registration, only if the file does not exist
 #   .cursor/hooks.json                Cursor hook registration, only if the file does not exist
@@ -13,6 +14,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 install -d "$project/.atlas/hooks" "$project/.claude/skills" "$project/.cursor"
 install -m 0755 "$here/hooks/php-search-hint.sh" "$project/.atlas/hooks/php-search-hint.sh"
+install -m 0755 "$here/atlas-grep.py" "$project/.atlas/atlas-grep.py"
 rm -rf "$project/.claude/skills/atlas-navigation"
 cp -R "$here/skills/atlas-navigation" "$project/.claude/skills/atlas-navigation"
 

@@ -25,13 +25,31 @@ pub(super) fn enrich_events(
     options
         .progress
         .phase("analysis", "yii2_events", Some(files.len()), "files");
+    let workers = options.workers.min(files.len().max(1)).max(1);
+    options.progress.set_workers(workers);
+    let mut slots: Vec<Option<Result<Vec<Binding>, String>>> = files.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let file = &files[position];
+            options.progress.work_started(&file.path);
+            let mut local = Vec::new();
+            let outcome = if file.path.ends_with(".php") {
+                options.check(0)?;
+                scan_file(file, options, &mut local).map(|()| local)
+            } else {
+                Ok(local)
+            };
+            options.progress.work_finished(&file.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
     let mut bindings = Vec::new();
-    for file in files {
-        options.check(graph.nodes.len() + graph.edges.len())?;
-        if !file.path.ends_with(".php") {
-            continue;
-        }
-        scan_file(file, options, &mut bindings)?;
+    for slot in slots {
+        bindings.extend(slot.expect("yii2 events worker filled its slot")?);
     }
     let method_ids: BTreeSet<String> = graph
         .nodes

@@ -127,7 +127,36 @@ impl PluginRegistry {
                 files: &selected,
                 options,
             };
-            let mut graph = language.analyze_with_members(&selected, options, &members)?;
+            let corpus_hashes = crate::analysis_checkpoint::hashes_for_paths(
+                &options.source_hashes,
+                selected.iter().map(|f| f.path.as_str()),
+            );
+            let mut graph = if let Some(dir) = options.checkpoint_dir.as_ref() {
+                if let Some(cached) =
+                    crate::analysis_checkpoint::load(dir, language.id(), &corpus_hashes)?
+                {
+                    options.progress.phase(
+                        "analysis",
+                        "checkpoint_restored",
+                        Some(cached.nodes.len()),
+                        "nodes",
+                    );
+                    cached
+                } else {
+                    let graph = language.analyze_with_members(&selected, options, &members)?;
+                    if !frameworks_of_language.is_empty() {
+                        let _ = crate::analysis_checkpoint::save(
+                            dir,
+                            language.id(),
+                            &corpus_hashes,
+                            &graph,
+                        );
+                    }
+                    graph
+                }
+            } else {
+                language.analyze_with_members(&selected, options, &members)?
+            };
             let valid_php: Vec<_> = selected
                 .into_iter()
                 .filter(|f| {

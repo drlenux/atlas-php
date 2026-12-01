@@ -33,53 +33,81 @@ pub(super) fn attribute_members(
     files: &[SourceFile],
     options: &AnalysisOptions,
 ) -> Result<Vec<Node>, String> {
+    let classes: Vec<&Node> = nodes.iter().filter(|n| n.kind == "class").collect();
     options.progress.phase(
         "analysis",
         "yii2_model_attributes",
-        Some(nodes.iter().filter(|n| n.kind == "class").count()),
+        Some(classes.len()),
         "classes",
     );
+    let workers = options.workers.min(classes.len().max(1)).max(1);
+    options
+        .progress
+        .set_workers(workers.min(classes.len().max(1)));
     let existing: BTreeSet<String> = nodes
         .iter()
         .filter(|n| n.kind == "property")
         .map(|n| n.id.clone())
         .collect();
+    let mut slots: Vec<Option<Result<Vec<Node>, String>>> = classes.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let class = classes[position];
+            options.progress.work_started(&class.span.path);
+            let outcome = (|| {
+                options.check(0)?;
+                if options.declaration_only(&class.span.path)
+                    || !is_active_record(index, &class.qualified_name)
+                {
+                    return Ok(Vec::new());
+                }
+                let mut local = Vec::new();
+                let mut seen = BTreeSet::new();
+                for attr in collect_attributes(class, files, index, options)? {
+                    let id = format!("property:{}::${}", class.qualified_name, attr.name);
+                    if existing.contains(&id) || !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    local.push(Node {
+                        id,
+                        kind: "property".into(),
+                        name: format!("${}", attr.name),
+                        qualified_name: format!("{}::${}", class.qualified_name, attr.name),
+                        span: SourceSpan {
+                            path: class.span.path.clone(),
+                            start_line: attr.line.max(1),
+                            end_line: attr.line.max(1),
+                        },
+                        metadata: json!({
+                            "type_source": "framework",
+                            "framework": "yii2",
+                            "framework_evidence": attr.evidence,
+                            "magic": true,
+                            "access": "readwrite",
+                            "ar_attribute": true,
+                            "commented": false,
+                        }),
+                        trust: 1,
+                        revision: 0,
+                    });
+                }
+                Ok(local)
+            })();
+            options.progress.work_finished(&class.span.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
     let mut out = Vec::new();
-    for class in nodes.iter().filter(|n| n.kind == "class") {
-        options.check(out.len())?;
-        if options.declaration_only(&class.span.path) {
-            continue;
-        }
-        if !is_active_record(index, &class.qualified_name) {
-            continue;
-        }
-        for attr in collect_attributes(class, files, index, options)? {
-            let id = format!("property:{}::${}", class.qualified_name, attr.name);
-            if existing.contains(&id) || out.iter().any(|n: &Node| n.id == id) {
-                continue;
+    let mut seen = existing;
+    for slot in slots {
+        for node in slot.expect("yii2 model_attributes worker filled its slot")? {
+            if seen.insert(node.id.clone()) {
+                out.push(node);
             }
-            out.push(Node {
-                id,
-                kind: "property".into(),
-                name: format!("${}", attr.name),
-                qualified_name: format!("{}::${}", class.qualified_name, attr.name),
-                span: SourceSpan {
-                    path: class.span.path.clone(),
-                    start_line: attr.line.max(1),
-                    end_line: attr.line.max(1),
-                },
-                metadata: json!({
-                    "type_source": "framework",
-                    "framework": "yii2",
-                    "framework_evidence": attr.evidence,
-                    "magic": true,
-                    "access": "readwrite",
-                    "ar_attribute": true,
-                    "commented": false,
-                }),
-                trust: 1,
-                revision: 0,
-            });
         }
     }
     Ok(out)
@@ -91,39 +119,63 @@ pub(super) fn collect_table_links(
     index: &Index<'_>,
     options: &AnalysisOptions,
 ) -> Result<Vec<TableLink>, String> {
+    let classes: Vec<&Node> = graph.nodes.iter().filter(|n| n.kind == "class").collect();
     options.progress.phase(
         "analysis",
         "yii2_model_tables",
-        Some(graph.nodes.iter().filter(|n| n.kind == "class").count()),
+        Some(classes.len()),
         "classes",
     );
+    let workers = options.workers.min(classes.len().max(1)).max(1);
+    options
+        .progress
+        .set_workers(workers.min(classes.len().max(1)));
+    let mut slots: Vec<Option<Result<Option<TableLink>, String>>> =
+        classes.iter().map(|_| None).collect();
+    crate::parallel::try_for_each_mut(
+        &mut slots,
+        workers,
+        || (),
+        |_, position, slot| {
+            let class = classes[position];
+            options.progress.work_started(&class.span.path);
+            let outcome = (|| {
+                options.check(graph.nodes.len() + graph.edges.len())?;
+                if options.declaration_only(&class.span.path) {
+                    return Ok(None);
+                }
+                if !is_active_record(index, &class.qualified_name) {
+                    return Ok(None);
+                }
+                let (schema, table) = table_name_for(class, files, index).unwrap_or_else(|| {
+                    let short = class
+                        .qualified_name
+                        .rsplit('\\')
+                        .next()
+                        .unwrap_or(&class.name);
+                    ("public".into(), camel2id(short))
+                });
+                let attributes = collect_attributes(class, files, index, options)?;
+                Ok(Some(TableLink {
+                    class_id: class.id.clone(),
+                    class_qn: class.qualified_name.clone(),
+                    class_path: class.span.path.clone(),
+                    class_line: class.span.start_line,
+                    schema,
+                    table,
+                    attributes,
+                }))
+            })();
+            options.progress.work_finished(&class.span.path);
+            *slot = Some(outcome);
+            Ok(())
+        },
+    )?;
     let mut links = Vec::new();
-    for class in graph.nodes.iter().filter(|n| n.kind == "class") {
-        options.check(graph.nodes.len() + graph.edges.len() + links.len())?;
-        if options.declaration_only(&class.span.path) {
-            continue;
+    for slot in slots {
+        if let Some(link) = slot.expect("yii2 model_tables worker filled its slot")? {
+            links.push(link);
         }
-        if !is_active_record(index, &class.qualified_name) {
-            continue;
-        }
-        let (schema, table) = table_name_for(class, files, index).unwrap_or_else(|| {
-            let short = class
-                .qualified_name
-                .rsplit('\\')
-                .next()
-                .unwrap_or(&class.name);
-            ("public".into(), camel2id(short))
-        });
-        let attributes = collect_attributes(class, files, index, options)?;
-        links.push(TableLink {
-            class_id: class.id.clone(),
-            class_qn: class.qualified_name.clone(),
-            class_path: class.span.path.clone(),
-            class_line: class.span.start_line,
-            schema,
-            table,
-            attributes,
-        });
     }
     Ok(links)
 }

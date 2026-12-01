@@ -1,5 +1,5 @@
 import { periodFromDates, timelinePoints, rankElements, indexingView } from './model.mjs';
-import { createIndexingPoller } from './indexing.mjs';
+import { createIndexingFeed } from './indexing.mjs';
 import { SEARCH_GROUPS, entityLabel, contextView, isOccurrence } from './explore.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -61,36 +61,81 @@ async function loadMeta() {
 }
 
 let lastIndexing;
-const indexingPoller = createIndexingPoller({
+let lastFeed = {};
+function indexingSocketUrl() {
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${location.host}/api/indexing/ws?token=${encodeURIComponent(state.token)}`;
+}
+function renderIndexingSteps(steps) {
+  const list = $('indexing-steps');
+  if (!steps?.length) {
+    list.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  list.hidden = false;
+  list.replaceChildren(...steps.map(step => {
+    const item = element('li', `${step.number}. ${step.name}`);
+    item.dataset.step = step.id;
+    if (step.current) item.classList.add('current');
+    if (step.done) item.classList.add('done');
+    return item;
+  }));
+}
+function renderPending(paths, more) {
+  const list = $('indexing-pending');
+  if (!paths?.length) {
+    list.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  list.hidden = false;
+  const items = paths.map(path => element('li', path));
+  if (more > 0) items.push(element('li', `и ещё ${more}`, 'more'));
+  list.replaceChildren(element('li', 'Ожидают переиндексации', 'pending-label'), ...items);
+}
+const indexingFeed = createIndexingFeed({
+  socketUrl: indexingSocketUrl,
   request: signal => api('/api/indexing', { signal }),
-  update: (snapshot, error) => {
+  update: (snapshot, error, feed = {}) => {
     if (snapshot) lastIndexing = snapshot;
-    const view = indexingView(lastIndexing, !error);
+    lastFeed = { ...lastFeed, ...feed };
+    const unauthorized = error?.status === 401;
+    const linked = Boolean(state.token) && !unauthorized;
+    const view = indexingView(lastIndexing, linked, lastFeed);
     $('indexing-title').textContent = view.title;
     $('indexing-stage').textContent = view.stage;
-    $('indexing-count').textContent = view.count;
+    const live = $('indexing-live');
+    live.textContent = view.live;
+    live.hidden = !state.token;
+    live.className = `live-chip ${view.liveKind}`;
+    renderIndexingSteps(linked ? view.steps : []);
+    $('indexing-count').textContent = view.count || (linked ? view.count : 'Подключитесь, чтобы увидеть прогресс.');
     $('indexing').classList.toggle('failed', view.failed);
     const bar = $('indexing-progress');
     bar.hidden = !view.active && view.percent === null;
     if (view.percent === null) bar.removeAttribute('value');
     else bar.value = view.percent;
-    bar.setAttribute('aria-label', snapshot?.state === 'completed' ? 'Индексация завершена' : 'Прогресс текущего этапа индексации');
-    $('indexing-elapsed').textContent = lastIndexing && lastIndexing.state !== 'waiting' && !error ? `Прошло ${view.elapsed}` : '';
+    bar.setAttribute('aria-label', lastIndexing?.state === 'completed' ? 'Индексация завершена' : 'Прогресс текущего этапа индексации');
+    $('indexing-elapsed').textContent = linked && lastIndexing && lastIndexing.state !== 'waiting' ? `Прошло ${view.elapsed}` : '';
     $('indexing-eta').textContent = view.eta;
     $('indexing-workers').textContent = view.workers;
     $('indexing-path').textContent = view.path;
     $('indexing-path').hidden = !view.path;
-    const message = error ? error.status === 401 ? error.message : 'Сервер не отвечает. Подключение восстановится автоматически.' : view.error;
+    renderPending(view.pending, view.pendingMore);
+    const message = unauthorized ? error.message
+      : error && !lastIndexing ? 'Сервер не отвечает. Подключение восстановится автоматически.'
+      : view.error;
     $('indexing-error').textContent = message;
     $('indexing-error').hidden = !message;
     $('reindex').disabled = !view.reindex.enabled;
-    $('reset-atlas').disabled = Boolean(error);
+    $('reset-atlas').disabled = !linked;
     $('reindex').textContent = view.reindex.label;
-    connection(!error);
+    connection(linked);
   },
 });
-window.addEventListener('pagehide', () => indexingPoller.stop());
-window.addEventListener('pageshow', event => { if (event.persisted && state.token) indexingPoller.start(); });
+window.addEventListener('pagehide', () => indexingFeed.stop());
+window.addEventListener('pageshow', event => { if (event.persisted && state.token) indexingFeed.start(); });
 
 function setMetrics(analytics) {
   $('metric-responses').textContent = number.format(analytics.total_responses);
@@ -232,7 +277,7 @@ $('connect-form').addEventListener('submit', event => {
   event.preventDefault();
   state.token = $('token').value.trim();
   lastIndexing = undefined;
-  indexingPoller.start();
+  indexingFeed.start();
   guarded(async () => {
     connection(false);
     await Promise.all([loadMeta(), loadAnalytics(), loadReviews()]);
