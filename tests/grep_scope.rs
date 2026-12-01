@@ -152,6 +152,123 @@ fn path_prefix_does_not_require_full_tree_hits_outside() {
 }
 
 #[test]
+fn path_prefix_outside_watch_scans_nothing() {
+    let root = project();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/run.sh"), "aggregatorua\n").unwrap();
+    let watch = ["deploy".to_owned()];
+    let walk = SourceWalk {
+        watch_dirs: &watch,
+        ..walk(&root)
+    };
+    let page = AtlasService::new(Box::new(MemoryRepository::new()))
+        .grep_source(
+            &root,
+            walk,
+            GrepRequest {
+                query: "aggregatorua",
+                limit: 50,
+                path_prefix: Some("scripts"),
+                ..GrepRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(hit_paths(&page).is_empty(), "{page:?}");
+    assert_eq!(page.scope.file_count, 0);
+}
+
+#[test]
+fn path_prefix_under_declaration_paths_is_scanned() {
+    let root = project();
+    std::fs::create_dir_all(root.join("vendor/yiisoft/db")).unwrap();
+    std::fs::write(
+        root.join("vendor/yiisoft/db/Connection.php"),
+        "<?php function useMaster() {}\n",
+    )
+    .unwrap();
+    let watch = ["deploy".to_owned()];
+    let declarations = ["vendor/yiisoft".to_owned()];
+    let walk = SourceWalk {
+        watch_dirs: &watch,
+        declaration_paths: &declarations,
+        include_vendor: false,
+        ..walk(&root)
+    };
+    let page = AtlasService::new(Box::new(MemoryRepository::new()))
+        .grep_source(
+            &root,
+            walk,
+            GrepRequest {
+                query: "useMaster",
+                limit: 50,
+                path_prefix: Some("vendor/yiisoft"),
+                include_vendor: false,
+                ..GrepRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        hit_paths(&page).contains(&"vendor/yiisoft/db/Connection.php".to_owned()),
+        "{page:?}"
+    );
+}
+
+#[test]
+fn path_prefix_under_vendor_requires_include_vendor() {
+    let root = project();
+    std::fs::create_dir_all(root.join("vendor/yiisoft/db")).unwrap();
+    std::fs::write(
+        root.join("vendor/yiisoft/db/Connection.php"),
+        "<?php function useMaster() {}\n",
+    )
+    .unwrap();
+    let watch = ["deploy".to_owned()];
+    let denied = SourceWalk {
+        watch_dirs: &watch,
+        include_vendor: false,
+        ..walk(&root)
+    };
+    let denied_page = AtlasService::new(Box::new(MemoryRepository::new()))
+        .grep_source(
+            &root,
+            denied,
+            GrepRequest {
+                query: "useMaster",
+                limit: 50,
+                path_prefix: Some("vendor/yiisoft"),
+                include_vendor: false,
+                ..GrepRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(hit_paths(&denied_page).is_empty(), "{denied_page:?}");
+    assert_eq!(denied_page.scope.file_count, 0);
+
+    let allowed = SourceWalk {
+        watch_dirs: &watch,
+        include_vendor: true,
+        ..walk(&root)
+    };
+    let allowed_page = AtlasService::new(Box::new(MemoryRepository::new()))
+        .grep_source(
+            &root,
+            allowed,
+            GrepRequest {
+                query: "useMaster",
+                limit: 50,
+                path_prefix: Some("vendor/yiisoft"),
+                include_vendor: true,
+                ..GrepRequest::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        hit_paths(&allowed_page).contains(&"vendor/yiisoft/db/Connection.php".to_owned()),
+        "{allowed_page:?}"
+    );
+}
+
+#[test]
 fn test_paths_are_counted_not_matched_when_excluded() {
     let root = project();
     let watch = [".".to_owned()];

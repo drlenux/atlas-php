@@ -62,7 +62,25 @@ pub fn list_source_paths(config: &Config) -> Result<Vec<String>, String> {
         .map(|(relative, _, _)| relative)
         .collect();
     paths.sort();
+    // A path can appear twice when it is both a watch root and a declaration root.
+    paths.dedup();
     Ok(paths)
+}
+
+/// Parts of `roots` that intersect `prefix`: the prefix itself when a root contains it,
+/// or the root when the prefix contains that root.
+fn clip_roots(roots: &[String], prefix: &str) -> Vec<String> {
+    let within = |path: &str, base: &str| path == base || path.starts_with(&format!("{base}/"));
+    let mut clipped = BTreeSet::new();
+    for root in roots {
+        let root = root.trim_end_matches('/');
+        if root.is_empty() || root == "." || within(prefix, root) {
+            clipped.insert(prefix.to_owned());
+        } else if within(root, prefix) {
+            clipped.insert(root.to_owned());
+        }
+    }
+    clipped.into_iter().collect()
 }
 
 /// Discovery knobs for withGrep without a full runtime [`Config`].
@@ -83,12 +101,28 @@ impl SourceWalk<'_> {
     }
 
     /// When `under` is set (atlas_grep `path_prefix`), walk only that file or subtree.
+    ///
+    /// The prefix is clipped to the same roots as a full walk (`watch_dirs`, plus `vendor`
+    /// when `include_vendor`, otherwise `declaration_paths`). Library roots stay in
+    /// `declaration_paths` with `include_vendor = false` so `excluded()` allows them and
+    /// the walker does not open all of `vendor/`.
     pub fn list_paths_under(&self, under: Option<&str>) -> Result<Vec<String>, String> {
         let under = under
             .map(|p| p.trim_end_matches('/'))
             .filter(|p| !p.is_empty());
         let (watch_dirs, include_vendor, declaration_paths) = match under {
-            Some(prefix) => (vec![prefix.to_owned()], false, Vec::new()),
+            Some(prefix) => {
+                let library_roots = if self.include_vendor {
+                    vec!["vendor".to_owned()]
+                } else {
+                    self.declaration_paths.to_vec()
+                };
+                (
+                    clip_roots(self.watch_dirs, prefix),
+                    false,
+                    clip_roots(&library_roots, prefix),
+                )
+            }
             None => (
                 self.watch_dirs.to_vec(),
                 self.include_vendor,

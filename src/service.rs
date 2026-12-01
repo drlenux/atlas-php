@@ -132,7 +132,18 @@ impl AtlasService {
         request: GrepRequest<'_>,
     ) -> Result<GrepPage> {
         let paths = Self::grep_paths(&walk, &request)?;
-        Ok(grep_search::grep_page(root, &paths, &request, &[]))
+        // Walk already applied include_vendor / declaration_paths; do not drop those hits again.
+        let mut page = grep_search::grep_page(
+            root,
+            &paths,
+            &GrepRequest {
+                include_vendor: true,
+                ..request
+            },
+            &[],
+        );
+        page.scope.include_vendor = request.include_vendor;
+        Ok(page)
     }
 
     /// Filesystem walk only (no DB path union): text search must see configs without nodes,
@@ -177,12 +188,18 @@ impl AtlasService {
             ..GrepRequest::default()
         };
         let paths = Self::grep_paths(&walk, &grep_request)?;
-        Ok(Some(grep_search::grep_page(
+        // Walk already scoped vendor / declaration_paths.
+        let mut page = grep_search::grep_page(
             root,
             &paths,
-            &grep_request,
+            &GrepRequest {
+                include_vendor: true,
+                ..grep_request
+            },
             &covered,
-        )))
+        );
+        page.scope.include_vendor = request.include_vendor;
+        Ok(Some(page))
     }
 
     /// Live file slice by path or by graph entity span (MCP `atlas_read`).

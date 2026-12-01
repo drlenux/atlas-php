@@ -642,7 +642,12 @@ def local_files(root: Path, setup: Setup, operand: Operand, opts: Opts) -> Atlas
                 if name not in ALWAYS_SKIPPED
                 and not _excluded_path(f"{rel_dir}/{name}" if rel_dir else name, setup)
             ]
-            if not opts.include_vendor and (rel_dir == "vendor" or rel_dir.startswith("vendor/")):
+            vendor_ok = (
+                opts.include_vendor
+                or operand.rel == "vendor"
+                or operand.rel.startswith("vendor/")
+            )
+            if not vendor_ok and (rel_dir == "vendor" or rel_dir.startswith("vendor/")):
                 dirnames[:] = []
                 continue
             for name in filenames:
@@ -1004,16 +1009,19 @@ def run(opts: Opts, root: Path, setup: Setup) -> int:
             if not _under(path, operand.rel) or not _path_selected(path, opts):
                 continue
             name = operand.display(root, path)
-            if opts.quiet or opts.files_with_matches:
-                printer.file_name(name)
-                if opts.quiet:
-                    break
-                continue
             lines = _read_lines(root / path)
             if lines is None:
                 if not opts.no_messages:
                     print(f"atlas-grep: {name}: cannot read", file=sys.stderr)
                 errors = True
+                continue
+            # local_files() returns every candidate; match before -l/-q (unlike remote
+            # atlas_grep files_with_matches, which already filtered).
+            if opts.quiet or opts.files_with_matches:
+                if any(query.local.search(text) for text in lines):
+                    printer.file_name(name)
+                    if opts.quiet:
+                        break
                 continue
             numbers = [n for n, text in enumerate(lines, 1) if query.local.search(text)]
             if opts.max_count is not None:

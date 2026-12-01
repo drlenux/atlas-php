@@ -249,16 +249,18 @@ fn failed_index_batch_rolls_back_earlier_objects() {
     index(&mut s, vec![node("a", "A", 1)], vec![]);
     let mut changed = node("a", "A", 9);
     changed.metadata["type"] = json!("bool");
+    // Dangling edges are skipped (diagnostic), not a hard abort — use invalid metadata
+    // so the publish fails after the node write and the transaction rolls back.
     let result = s.index(
         GraphSnapshot {
             nodes: vec![changed],
             edges: vec![Edge {
                 id: "bad".into(),
                 kind: "calls".into(),
-                from: "absent".into(),
+                from: "a".into(),
                 to: Some("a".into()),
                 span: SourceSpan::default(),
-                metadata: json!({}),
+                metadata: json!(null),
                 trust: 1,
                 revision: 0,
             }],
