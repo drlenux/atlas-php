@@ -10,12 +10,13 @@ use code_atlas::{
     http::{router, HttpConfig},
     repository::{MemoryRepository, Repository},
     service::AtlasService,
+    service_pool::ServicePool,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use tower::ServiceExt;
 
@@ -81,16 +82,21 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|token| token.strip_prefix(prefix.as_str()))
 }
 
-fn service() -> Arc<Mutex<AtlasService>> {
+fn service() -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"a", "kind":"method", "name":"pay", "qualified_name":"A::pay", "span":{"path":"a.php","start_line":2,"end_line":4}, "metadata":{"note":"original"}},
         {"id":"b", "kind":"class", "name":"A", "qualified_name":"A", "span":{"path":"a.php","start_line":1,"end_line":5}}
     ], "edges":[{"id":"e","kind":"contains","from":"b","to":"a","span":{"path":"a.php","start_line":2,"end_line":4}}]})).unwrap();
     service
-        .index(snapshot, vec!["a.php".to_owned()], vec![], &std::collections::BTreeMap::new())
+        .index(
+            snapshot,
+            vec!["a.php".to_owned()],
+            vec![],
+            &std::collections::BTreeMap::new(),
+        )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 
 #[tokio::test]
@@ -101,7 +107,7 @@ async fn indexing_status_requires_review_token_and_does_not_wait_for_service() {
     let (release, wait) = std::sync::mpsc::channel();
     let (locked, observed) = std::sync::mpsc::channel();
     let publication = std::thread::spawn(move || {
-        let _guard = shared.lock().unwrap();
+        let _guard = shared.lock();
         locked.send(()).unwrap();
         let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
     });
@@ -317,7 +323,6 @@ async fn mcp_context_and_outline_deliveries_increment_analytics() {
     assert_eq!(
         shared
             .lock()
-            .unwrap()
             .analytics(0, 4102444800, 86400)
             .unwrap()
             .total_responses,
@@ -326,11 +331,7 @@ async fn mcp_context_and_outline_deliveries_increment_analytics() {
     call(app.clone(), "/mcp", "agent-secret", json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"atlas_context","arguments":{"entity_id":"a"}}})).await;
     call(app.clone(), "/mcp", "agent-secret", json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"atlas_outline","arguments":{"entity_id":"a"}}})).await;
     call(app, "/mcp", "agent-secret", json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"atlas_search","arguments":{"query":"A","limit":5}}})).await;
-    let stats = shared
-        .lock()
-        .unwrap()
-        .analytics(0, 4102444800, 86400)
-        .unwrap();
+    let stats = shared.lock().analytics(0, 4102444800, 86400).unwrap();
     assert_eq!(stats.total_responses, 3);
     assert!(stats.unique_nodes >= 1, "{stats:?}");
     // Outline of method `a` reads the contains edge from class `b`.
@@ -586,7 +587,7 @@ async fn invalid_json_protocol_version_and_missing_entities_are_reported() {
     assert_eq!(invalid["result"]["isError"], true);
 }
 
-fn lean_service() -> Arc<Mutex<AtlasService>> {
+fn lean_service() -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"method:pay", "kind":"method", "name":"pay", "qualified_name":"Wallet::pay", "span":{"path":"w.php","start_line":2,"end_line":9}, "metadata":{"returns":[{"snippet":"return 1;"}],"imports":{"X":"Y"}}},
@@ -601,9 +602,14 @@ fn lean_service() -> Arc<Mutex<AtlasService>> {
         {"id":"k1","kind":"calls","from":"call_site:caller:1","to":"method:pay","span":{"path":"w.php","start_line":11,"end_line":11}}
     ], "diagnostics":[{"path":"w.php","line":3,"code":"unresolved_call","message":"cannot resolve"}]})).unwrap();
     service
-        .index(snapshot, vec!["w.php".to_owned()], vec![], &std::collections::BTreeMap::new())
+        .index(
+            snapshot,
+            vec!["w.php".to_owned()],
+            vec![],
+            &std::collections::BTreeMap::new(),
+        )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 async fn tool(app: axum::Router, name: &str, arguments: Value) -> Value {
     let (_, reply) = call(app, "/mcp", "agent-secret", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await;
@@ -1171,7 +1177,7 @@ async fn reviewer_reset_requires_confirmation_and_queues_a_reindex() {
 }
 
 /// Wallet owns pay (root) and sibling refund; used to compare MCP and web context.
-fn owner_service() -> Arc<Mutex<AtlasService>> {
+fn owner_service() -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"class:Wallet", "kind":"class", "name":"Wallet", "span":{"path":"w.php","start_line":1,"end_line":20}},
@@ -1182,9 +1188,14 @@ fn owner_service() -> Arc<Mutex<AtlasService>> {
         {"id":"o2","kind":"contains","from":"class:Wallet","to":"method:refund","span":{"path":"w.php","start_line":6,"end_line":9}}
     ]})).unwrap();
     service
-        .index(snapshot, vec!["w.php".to_owned()], vec![], &std::collections::BTreeMap::new())
+        .index(
+            snapshot,
+            vec!["w.php".to_owned()],
+            vec![],
+            &std::collections::BTreeMap::new(),
+        )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 
 fn node_ids(body: &Value) -> Vec<String> {
@@ -1325,7 +1336,7 @@ async fn batch_runs_several_tools_in_one_request_and_isolates_errors() {
     );
 }
 
-fn tests_service() -> Arc<Mutex<AtlasService>> {
+fn tests_service() -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"method:pay", "kind":"method", "name":"pay", "span":{"path":"app/Wallet.php","start_line":2,"end_line":4}},
@@ -1351,7 +1362,7 @@ fn tests_service() -> Arc<Mutex<AtlasService>> {
             &std::collections::BTreeMap::new(),
         )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 
 #[tokio::test]
@@ -1526,7 +1537,7 @@ async fn grep_exclusions_also_apply_to_indexed_paths() {
     assert!(!grep.contains("w.php:"), "{grep}");
 }
 
-fn areas_service() -> Arc<Mutex<AtlasService>> {
+fn areas_service() -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"method:pay", "kind":"method", "name":"pay", "span":{"path":"lib/P.php","start_line":2,"end_line":3}},
@@ -1552,7 +1563,7 @@ fn areas_service() -> Arc<Mutex<AtlasService>> {
             &std::collections::BTreeMap::new(),
         )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 
 #[tokio::test]
@@ -1698,7 +1709,7 @@ impl Repository for PanickingSearch {
     }
 }
 
-fn panicking_service(armed: Arc<AtomicBool>) -> Arc<Mutex<AtlasService>> {
+fn panicking_service(armed: Arc<AtomicBool>) -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(PanickingSearch {
         inner: MemoryRepository::new(),
         armed,
@@ -1707,9 +1718,14 @@ fn panicking_service(armed: Arc<AtomicBool>) -> Arc<Mutex<AtlasService>> {
         {"id":"a", "kind":"method", "name":"pay", "qualified_name":"A::pay", "span":{"path":"a.php","start_line":2,"end_line":4}}
     ], "edges":[]})).unwrap();
     service
-        .index(snapshot, vec!["a.php".to_owned()], vec![], &std::collections::BTreeMap::new())
+        .index(
+            snapshot,
+            vec!["a.php".to_owned()],
+            vec![],
+            &std::collections::BTreeMap::new(),
+        )
         .unwrap();
-    Arc::new(Mutex::new(service))
+    ServicePool::one(service)
 }
 
 fn search_call(id: u64) -> Value {
@@ -1762,7 +1778,7 @@ async fn poisoned_service_lock_is_recovered_for_mcp_and_reviewer_calls() {
     let shared = service();
     let poisoner = shared.clone();
     let _ = std::thread::spawn(move || {
-        let _guard = poisoner.lock().unwrap();
+        let _guard = poisoner.lock();
         panic!("simulated panic while the service lock is held");
     })
     .join();

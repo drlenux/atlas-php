@@ -739,7 +739,7 @@ fn repeated_diagnostics_for_unpublished_files_do_not_accumulate() {
                 edges: vec![],
                 diagnostics: vec![parse_error.clone()],
                 spill_dir: None,
-        },
+            },
             vec!["src/Test.php".into()],
             vec![],
             &std::collections::BTreeMap::new(),

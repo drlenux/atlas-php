@@ -260,7 +260,7 @@ pub fn grep_page(
             continue;
         }
         page.scope.file_count += 1;
-        // Binary content is checked first: a large binary is not an incomplete scan.
+        // Binary before size: a huge binary is excluded, not an incomplete skip.
         match starts_binary(&full) {
             Ok(true) => {
                 *page.excluded.entry("binary".into()).or_default() += 1;
@@ -280,6 +280,20 @@ pub fn grep_page(
                 path: relative.clone(),
                 reason: format!("file_too_large:{}>{}", meta.len(), request.max_file_bytes),
             });
+            continue;
+        }
+        // files_with_matches: stop at the first hit (no full-file materialization).
+        if request.output == GrepOutput::FilesWithMatches {
+            match file_has_match(&full, &matcher, write_only, request.query) {
+                Ok(true) => {
+                    file_counts.insert(relative.clone(), 1);
+                }
+                Ok(false) => {}
+                Err(error) => page.errors.push(GrepError {
+                    path: relative.clone(),
+                    message: error.to_string(),
+                }),
+            }
             continue;
         }
         let bytes = match std::fs::read(&full) {
@@ -598,6 +612,35 @@ fn starts_binary(path: &Path) -> std::io::Result<bool> {
     Ok(head.contains(&0))
 }
 
+/// Stream a file for `files_with_matches` and stop at the first matching line.
+fn file_has_match(
+    path: &Path,
+    matcher: &Matcher,
+    write_only: bool,
+    query: &str,
+) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(8 * 1024);
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if matcher.score(line.as_ref()).is_some()
+            && !(write_only && !looks_like_write(line.as_ref(), query))
+        {
+            return Ok(true);
+        }
+    }
+}
+
 /// Lines of a file decoded lossily (legacy encodings still match ASCII queries).
 fn text_lines(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
@@ -892,6 +935,26 @@ mod tests {
             &[],
         );
         assert!(!page.hits.is_empty(), "{page:?}");
+    }
+
+    #[test]
+    fn files_with_matches_lists_only_matching_files() {
+        let dir = tempfile_dir();
+        fs::write(dir.join("hit.php"), "<?php\nfoo();\n").unwrap();
+        fs::write(dir.join("miss.php"), "<?php\nbar();\n").unwrap();
+        let page = grep_page(
+            &dir,
+            &["hit.php".into(), "miss.php".into()],
+            &GrepRequest {
+                query: "foo",
+                limit: 10,
+                output: GrepOutput::FilesWithMatches,
+                ..GrepRequest::default()
+            },
+            &[],
+        );
+        assert_eq!(page.files, vec!["hit.php".to_owned()]);
+        assert!(page.hits.is_empty());
     }
 
     #[test]

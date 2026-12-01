@@ -21,4 +21,5 @@ pub mod progress;
 pub mod project;
 pub mod repository;
 pub mod service;
+pub mod service_pool;
 pub mod setup;

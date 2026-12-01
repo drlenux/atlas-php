@@ -616,12 +616,16 @@ class MyBonusController extends Controller {
     );
     coordinator.index_changes(&mut service).unwrap();
     let ctx = service
-        .context("method:partner\\controllers\\MyBonusController::actionIndex", 1, 50)
+        .context(
+            "method:partner\\controllers\\MyBonusController::actionIndex",
+            1,
+            50,
+        )
         .unwrap();
     assert!(
-        ctx.edges.iter().any(|e| {
-            e.kind == "provides" && e.to.as_deref() == Some(var)
-        }),
+        ctx.edges
+            .iter()
+            .any(|e| { e.kind == "provides" && e.to.as_deref() == Some(var) }),
         "provides must survive controller-only republish: {:?}",
         ctx.edges
             .iter()

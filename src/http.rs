@@ -7,6 +7,7 @@ use crate::{
     mcp_text, panic_guard,
     project::SourceWalk,
     service::{AtlasService, SupplementRequest},
+    service_pool::ServicePool,
 };
 use axum::{
     body::Bytes,
@@ -26,7 +27,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -75,14 +76,15 @@ pub struct HttpConfig {
 
 #[derive(Clone)]
 struct HttpState {
-    service: Arc<Mutex<AtlasService>>,
+    /// One libpq connection per slot; MCP/API calls take any free slot (parallel reads).
+    service: Arc<ServicePool>,
     progress: crate::progress::IndexingProgress,
     config: HttpConfig,
 }
 
 /// Transport adapters deliberately delegate every use case to AtlasService.
-pub fn router(service: Arc<Mutex<AtlasService>>, config: HttpConfig) -> Router {
-    let progress = panic_guard::lock(&service).indexing_progress();
+pub fn router(service: Arc<ServicePool>, config: HttpConfig) -> Router {
+    let progress = service.lock().indexing_progress();
     let state = HttpState {
         service,
         config,
@@ -233,10 +235,7 @@ async fn indexing(State(state): State<HttpState>) -> Json<crate::progress::Progr
 }
 
 /// Live indexing snapshots for the review UI. Auth: Bearer or `?token=` (browsers).
-async fn indexing_ws(
-    ws: WebSocketUpgrade,
-    State(state): State<HttpState>,
-) -> impl IntoResponse {
+async fn indexing_ws(ws: WebSocketUpgrade, State(state): State<HttpState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| indexing_ws_session(socket, state))
 }
 
@@ -390,8 +389,8 @@ where
     F: FnOnce(&mut AtlasService) -> crate::domain::Result<T> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let mut service = panic_guard::lock(&state.service);
-        // A panic ends this request only; the lock is released without poisoning.
+        let mut service = state.service.lock();
+        // A panic ends this request only; the slot is released without poisoning the pool.
         panic_guard::run(|| action(&mut service))
             .unwrap_or_else(|_| Err(AtlasError::storage("Service task failed")))
     })

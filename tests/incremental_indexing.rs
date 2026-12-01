@@ -213,7 +213,11 @@ fn restart_skips_unchanged_files_by_path_md5() {
         "unchanged graph must not be rewritten on restart"
     );
 
-    write(p.dir.path(), "app/A.php", &A.replace("return 1;", "return 2;"));
+    write(
+        p.dir.path(),
+        "app/A.php",
+        &A.replace("return 1;", "return 2;"),
+    );
     restarted.index_changes(&mut p.service).unwrap();
     assert_eq!(
         restarted
@@ -253,7 +257,11 @@ fn unrelated_file_change_during_incremental_prepare_does_not_abort_publish() {
     );
     let prepared = p.coordinator.prepare_changes().unwrap();
     // Touch a file outside the incremental scope while analysis is already done.
-    write(p.dir.path(), "app/Other.php", &OTHER.replace("return 0;", "return 9;"));
+    write(
+        p.dir.path(),
+        "app/Other.php",
+        &OTHER.replace("return 0;", "return 9;"),
+    );
     p.coordinator
         .publish(&mut p.service, prepared)
         .expect("edit outside scope must not fail publish");

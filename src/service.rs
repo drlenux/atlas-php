@@ -79,6 +79,12 @@ impl AtlasService {
         }
     }
 
+    /// Share watcher/publication status across MCP pool slots and the indexer.
+    pub fn with_progress(mut self, progress: IndexingProgress) -> Self {
+        self.progress = progress;
+        self
+    }
+
     pub fn indexing_progress(&self) -> IndexingProgress {
         self.progress.clone()
     }
@@ -125,25 +131,15 @@ impl AtlasService {
         walk: SourceWalk<'_>,
         request: GrepRequest<'_>,
     ) -> Result<GrepPage> {
-        let paths = self.grep_paths(&walk)?;
+        let paths = Self::grep_paths(&walk, &request)?;
         Ok(grep_search::grep_page(root, &paths, &request, &[]))
     }
 
-    /// Graph source paths plus the walked tree (files without graph nodes included).
-    fn grep_paths(&mut self, walk: &SourceWalk<'_>) -> Result<Vec<String>> {
-        // Indexed paths obey the text search scope too (index and grep scopes differ).
-        let mut set: BTreeSet<String> = self
-            .source_paths()?
-            .into_iter()
-            .filter(|path| {
-                !crate::project::always_excluded(path)
-                    && !crate::project::matches_exclusion(path, walk.excludes)
-            })
-            .collect();
-        if let Ok(walked) = walk.list_paths() {
-            set.extend(walked);
-        }
-        Ok(set.into_iter().collect())
+    /// Filesystem walk only (no DB path union): text search must see configs without nodes,
+    /// and a full `atlas_nodes`/`atlas_edges` path scan was a fixed ~1s+ cost per call.
+    fn grep_paths(walk: &SourceWalk<'_>, request: &GrepRequest<'_>) -> Result<Vec<String>> {
+        walk.list_paths_under(request.path_prefix)
+            .map_err(AtlasError::invalid)
     }
 
     /// `withGrep`: source lines matching the search that atlas did not return.
@@ -168,22 +164,23 @@ impl AtlasService {
             exclude_paths: None,
             ..search.clone()
         })?;
-        let paths = self.grep_paths(&walk)?;
+        let grep_request = GrepRequest {
+            query: &needle,
+            limit: SUPPLEMENT_LIMIT,
+            after: request.grep_cursor,
+            kinds: &search.kinds,
+            symbol_mode: symbol,
+            // Same match rule as the node search: `text` = whole identifier.
+            word: search.mode == SearchMode::Text,
+            max_file_bytes: request.max_file_bytes,
+            include_vendor: request.include_vendor,
+            ..GrepRequest::default()
+        };
+        let paths = Self::grep_paths(&walk, &grep_request)?;
         Ok(Some(grep_search::grep_page(
             root,
             &paths,
-            &GrepRequest {
-                query: &needle,
-                limit: SUPPLEMENT_LIMIT,
-                after: request.grep_cursor,
-                kinds: &search.kinds,
-                symbol_mode: symbol,
-                // Same match rule as the node search: `text` = whole identifier.
-                word: search.mode == SearchMode::Text,
-                max_file_bytes: request.max_file_bytes,
-                include_vendor: request.include_vendor,
-                ..GrepRequest::default()
-            },
+            &grep_request,
             &covered,
         )))
     }

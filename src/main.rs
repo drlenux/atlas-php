@@ -6,6 +6,7 @@ use code_atlas::{
     postgres::PostgresRepository,
     project::{discover, pending_paths, Debouncer},
     service::AtlasService,
+    service_pool::ServicePool,
 };
 use std::{
     collections::BTreeMap,
@@ -90,11 +91,31 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        eprintln!("code-atlas listening on {}", config.bind);
-        let service = Arc::new(Mutex::new(service));
-        let app = http::router(service.clone(), http_config);
+        // Shared progress + separate DB connections: MCP reads run in parallel; the
+        // indexer holds its own service so a publication does not stall /mcp.
+        let progress = service.indexing_progress();
+        let pool_size = (config.cpu_limit.ceil() as usize).clamp(2, 8);
+        let mut pool_services = Vec::with_capacity(pool_size);
+        pool_services.push(service.with_progress(progress.clone()));
+        for _ in 1..pool_size {
+            let repo = PostgresRepository::connect(&config.database_url)
+                .map_err(|e| std::io::Error::other(e.message))?;
+            pool_services.push(AtlasService::new(Box::new(repo)).with_progress(progress.clone()));
+        }
+        let index_repo = PostgresRepository::connect(&config.database_url)
+            .map_err(|e| std::io::Error::other(e.message))?;
+        let index_service = Arc::new(Mutex::new(
+            AtlasService::new(Box::new(index_repo)).with_progress(progress.clone()),
+        ));
+        let pool = ServicePool::new(pool_services);
+        eprintln!(
+            "code-atlas listening on {} (mcp_pool={} + indexer)",
+            config.bind,
+            pool.len()
+        );
+        let app = http::router(pool, http_config);
         let stop = Arc::new(AtomicBool::new(false));
-        spawn_watcher(service.clone(), config, log, stop.clone());
+        spawn_watcher(index_service, config, log, stop.clone());
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown())
             .await;
@@ -164,10 +185,7 @@ fn spawn_watcher(
         // Restore path→MD5 baseline from PostgreSQL so unchanged files are skipped.
         {
             let mut service = panic_guard::lock(&service);
-            if coordinator
-                .restore_from(&mut service)
-                .unwrap_or(false)
-            {
+            if coordinator.restore_from(&mut service).unwrap_or(false) {
                 if let Some(files) = coordinator.published_files().cloned() {
                     debounce.seed(files.clone());
                     *panic_guard::lock(&published) = Some(files);

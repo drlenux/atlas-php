@@ -79,19 +79,35 @@ pub struct SourceWalk<'a> {
 
 impl SourceWalk<'_> {
     pub fn list_paths(&self) -> Result<Vec<String>, String> {
+        self.list_paths_under(None)
+    }
+
+    /// When `under` is set (atlas_grep `path_prefix`), walk only that file or subtree.
+    pub fn list_paths_under(&self, under: Option<&str>) -> Result<Vec<String>, String> {
+        let under = under
+            .map(|p| p.trim_end_matches('/'))
+            .filter(|p| !p.is_empty());
+        let (watch_dirs, include_vendor, declaration_paths) = match under {
+            Some(prefix) => (vec![prefix.to_owned()], false, Vec::new()),
+            None => (
+                self.watch_dirs.to_vec(),
+                self.include_vendor,
+                self.declaration_paths.to_vec(),
+            ),
+        };
         let config = Config {
             database_url: String::new(),
             project_root: self.project_root.to_path_buf(),
             bind: "127.0.0.1:0".parse().expect("bind"),
             debounce_ms: 0,
             poll_ms: 1,
-            watch_dirs: self.watch_dirs.to_vec(),
+            watch_dirs,
             excludes: self.excludes.to_vec(),
             grep_excludes: self.excludes.to_vec(),
             read_excludes: Vec::new(),
             areas: Vec::new(),
-            include_vendor: self.include_vendor,
-            declaration_paths: self.declaration_paths.to_vec(),
+            include_vendor,
+            declaration_paths,
             language_plugins: self.language_plugins.to_vec(),
             framework_plugins: self.framework_plugins.to_vec(),
             language_versions: BTreeMap::new(),

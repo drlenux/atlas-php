@@ -125,6 +125,33 @@ fn ide_directories_are_never_scanned() {
 }
 
 #[test]
+fn path_prefix_does_not_require_full_tree_hits_outside() {
+    let root = project();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(root.join("other/only.php"), "<?php aggregatorua();\n").unwrap();
+    let watch = [".".to_owned()];
+    let walk = SourceWalk {
+        watch_dirs: &watch,
+        ..walk(&root)
+    };
+    let page = AtlasService::new(Box::new(MemoryRepository::new()))
+        .grep_source(
+            &root,
+            walk,
+            GrepRequest {
+                query: "aggregatorua",
+                limit: 50,
+                path_prefix: Some("deploy"),
+                ..GrepRequest::default()
+            },
+        )
+        .unwrap();
+    let paths = hit_paths(&page);
+    assert_eq!(paths, ["deploy/run.sh"]);
+    assert!(!paths.iter().any(|p| p.starts_with("other/")), "{paths:?}");
+}
+
+#[test]
 fn test_paths_are_counted_not_matched_when_excluded() {
     let root = project();
     let watch = [".".to_owned()];

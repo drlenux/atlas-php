@@ -26,8 +26,9 @@ examples/install-agent-hints.sh /path/to/slotor
 
 1. `cp examples/hooks/php-search-hint.sh <slotor>/.atlas/hooks/ && chmod +x <slotor>/.atlas/hooks/php-search-hint.sh`
 2. `cp examples/atlas-grep.py <slotor>/.atlas/ && chmod +x <slotor>/.atlas/atlas-grep.py` —
-   CLI с синтаксисом grep, внутри `atlas_search` + `withGrep=true` (нужны `ATLAS_AGENT_TOKEN`
-   и `ATLAS_HOST_PORT` / `ATLAS_URL`).
+   grep-совместимый CLI: локальный обход по `.atlas/setup.yaml` (быстро); MCP только для
+   `--nodes` или `ATLAS_GREP_REMOTE=1`. Неподдерживаемые флаги → system grep.
+   Опции Atlas: `--area`, `--include-vendor`, `--nodes`.
 3. Claude Code: слить [claude-settings.hooks.json](claude-settings.hooks.json) в
    `<slotor>/.claude/settings.json` (ключ `hooks.PreToolUse`).
    `additionalContext` у PreToolUse нужен Claude Code ≥ 2.1.9; на старых версиях подсказка
@@ -37,6 +38,22 @@ examples/install-agent-hints.sh /path/to/slotor
 5. `cp -R examples/skills/atlas-navigation <slotor>/.claude/skills/`
 
 `.atlas/` уже исключён из индексации и grep, поэтому хук и `atlas-grep.py` не попадут в граф.
+
+## atlas-grep.py: где ещё отличается от grep
+
+По умолчанию скрипт **не вызывает** MCP: обходит файлы локально по `.atlas/setup.yaml`
+(`index.watch` / `exclude`) и матчит у себя — по скорости близко к system grep на watched-дереве.
+`ATLAS_GREP_REMOTE=1` возвращает старый путь через `atlas_grep` (~1,6 с/вызов). `--nodes` ходит
+в `atlas_search`.
+
+- `-r PAT .` ищет только в `index.watch`, без `vendor/`, `.env` и `*-local.php`. Внутри указанного
+  пути тоже пропускаются исключения Atlas (`runtime`, `web/assets`, `*.min.js`, …). Чтобы поискать
+  в таком месте, укажи его путём явно (или `--include-vendor` для vendor при корневом операнде).
+- `-c` по папке не выводит файлы с нулём совпадений.
+- С `-r` и одним файлом имя файла выводится, как у BSD grep и ugrep. GNU grep 3.8 его не выводит.
+
+Сверка: [atlas-grep-compare.py](atlas-grep-compare.py) из корня проекта с установленным
+`.atlas/atlas-grep.py` (пути `WATCH`/`EXCLUDED` подстройте под свой `setup.yaml`).
 
 ## Поведение хука
 

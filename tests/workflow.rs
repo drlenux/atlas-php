@@ -8,14 +8,12 @@ use code_atlas::{
     indexer::IndexCoordinator,
     repository::MemoryRepository,
     service::AtlasService,
+    service_pool::ServicePool,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    fs,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, fs, sync::Arc};
+
 use tower::ServiceExt;
 
 async fn request(app: axum::Router, path: &str, token: &str, body: Value) -> Value {
@@ -57,9 +55,9 @@ async fn native_php_to_mcp_correction_reindex_review_and_analytics() {
     let mut indexer = IndexCoordinator::new(config);
     let report = indexer.index(&mut service).unwrap();
     assert!(report.nodes > 20 && report.edges > 20);
-    let shared = Arc::new(Mutex::new(service));
+    let shared = ServicePool::one(service);
     let app = router(
-        shared.clone(),
+        Arc::clone(&shared),
         HttpConfig {
             agent_token: "agent".into(),
             review_token: "reviewer".into(),
@@ -110,18 +108,13 @@ async fn native_php_to_mcp_correction_reindex_review_and_analytics() {
     let correction=request(app.clone(),"/mcp","agent",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"atlas_correct","arguments":{"kind":"node","id":id,"expected_revision":revision,"patch":{"metadata":{"note":"Reviewed mechanism"}},"reason":"test investigation"}}})).await;
     assert_eq!(correction["result"]["isError"], false);
     {
-        let mut service = shared.lock().unwrap();
+        let mut service = shared.lock();
         indexer.index(&mut service).unwrap();
         let root = service.context(id, 0, 1).unwrap().nodes.remove(0);
         assert_eq!(root.trust, 2);
         assert_eq!(root.metadata["note"], "Reviewed mechanism");
     }
-    let pending = shared
-        .lock()
-        .unwrap()
-        .pending_reviews(10)
-        .unwrap()
-        .remove(0);
+    let pending = shared.lock().pending_reviews(10).unwrap().remove(0);
     request(
         app.clone(),
         &format!("/api/reviews/{}/decision", pending.id),
@@ -129,7 +122,7 @@ async fn native_php_to_mcp_correction_reindex_review_and_analytics() {
         json!({"decision":"approve","expected_revision":pending.revision}),
     )
     .await;
-    let mut service = shared.lock().unwrap();
+    let mut service = shared.lock();
     assert_eq!(service.context(id, 0, 1).unwrap().nodes[0].trust, 3);
     assert_eq!(
         service

@@ -135,7 +135,7 @@ fn wallet() -> AtlasService {
                 edges,
                 diagnostics: vec![],
                 spill_dir: None,
-        },
+            },
             vec![PATH.into()],
             vec![],
             &std::collections::BTreeMap::new(),

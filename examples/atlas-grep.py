@@ -1,21 +1,45 @@
 #!/usr/bin/env python3
-"""Drop-in grep CLI → Code Atlas (`atlas_search` withGrep=true + `atlas_grep`).
+"""grep-compatible CLI over Code Atlas scope (local walk + match).
 
-Install: copy to <project>/.atlas/atlas-grep.py && chmod +x
-Usage:   .atlas/atlas-grep.py [grep-options] <pattern> [path ...]
+Usage: .atlas/atlas-grep.py [grep options] PATTERN [FILE|DIR ...]
 
-Mapping:
-  atlas_search(withGrep=true)  → graph nodes (always)
-  atlas_grep                   → text hits with full engine flags
-  client                       → -l/-c/-L/-v/-o/-H/-h/-n/-b/-q/--color/--null
+Scope comes from `.atlas/setup.yaml` (`index.watch`, `exclude`, `grep.exclude`, areas).
+Matching is local (same speed class as system grep on the watched tree). MCP is used only
+for `--nodes` (`atlas_search`). Set ATLAS_GREP_REMOTE=1 to discover files via `atlas_grep`
+instead (slow: ~1.6 s/call, kept for debugging).
 
-ENV: ATLAS_AGENT_TOKEN (required), ATLAS_HOST_PORT (8080) or ATLAS_URL.
+Handed to the system grep (same argv, Atlas-only options removed):
+  - options Atlas cannot serve: -v -L -z -b -P with backrefs, unknown/abbreviated options, ...;
+  - reading stdin (no operand without -r, or `-`), an empty pattern, a directory without -r;
+  - any error in remote mode: unreachable, no token, a regex Atlas rejects.
+Per operand / file, to the system grep as well:
+  - operands outside Atlas scope: outside `index.watch`, under `exclude`, outside the project;
+  - files larger than `grep.max_file_bytes` (default 2_000_000).
+
+Differences from grep that remain:
+  - `-r PAT .` (or no operand with -r) searches `index.watch` only — not vendor/, .env, *-local.php;
+    vendor/ needs --include-vendor or an operand under vendor/;
+  - inside an operand, setup.yaml excludes (runtime, web/assets, *.min.js, …) and
+    .git/.idea/.vscode/node_modules/.atlas are skipped — name that path as the operand to search it;
+  - `-c` over a directory omits files with 0 matches;
+  - with `-r` and a single file operand, the filename is printed (BSD grep / ugrep); GNU grep 3.8 does not.
+
+Atlas-only options:
+  --area=NAME[,NAME]  limit to areas of .atlas/setup.yaml (an operand inside an area passes it itself)
+  --include-vendor    search vendor/ too when the operand is the project root
+  --nodes             after the grep output, print atlas_search graph nodes for the pattern
+
+ENV: ATLAS_AGENT_TOKEN / ATLAS_HOST_PORT / ATLAS_URL for `--nodes` or ATLAS_GREP_REMOTE;
+     unset ones are read from <root>/.atlas/.env.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -23,37 +47,49 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-EXIT_MATCH = 0
-EXIT_NO_MATCH = 1
-EXIT_ERROR = 2
-DEFAULT_LIMIT = 50
-MAX_PAGES = 40
-ATLAS_CONTEXT_MAX = 5
+EXIT_MATCH, EXIT_NO_MATCH, EXIT_ERROR = 0, 1, 2
+PAGE_LIMIT = 200
+MAX_PAGES = 2000
+MCP_PROTOCOL_VERSION = "2025-11-25"
+ALWAYS_SKIPPED = {".git", ".idea", ".vscode", "node_modules", ".atlas"}
+ATLAS_ONLY_FLAGS = {"--nodes", "--include-vendor"}
 
 
-def _die(message: str, code: int = EXIT_ERROR) -> None:
-    print(f"atlas-grep: {message}", file=sys.stderr)
-    raise SystemExit(code)
+class Delegate(Exception):
+    """Hand the whole call to the system grep."""
 
 
-def _load_dotenv(start: Path) -> None:
-    for directory in [start, *start.parents]:
-        env_path = directory / ".env"
-        if not env_path.is_file():
-            continue
-        try:
-            text = env_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return
-        for raw in text.splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            if key and key not in os.environ:
-                os.environ[key] = value.strip().strip("'").strip('"')
+class AtlasError(Exception):
+    """Atlas could not answer; the whole call goes to the system grep."""
+
+
+# --------------------------------------------------------------------------- project / env
+
+
+def _project_root() -> Optional[Path]:
+    here = Path(__file__).resolve().parent
+    if here.name == ".atlas":
+        return here.parent
+    for directory in [Path.cwd(), *Path.cwd().parents]:
+        if (directory / ".atlas").is_dir():
+            return directory
+    return None
+
+
+def _load_env(root: Path) -> None:
+    env_path = root / ".atlas" / ".env"
+    try:
+        text = env_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        if key and key not in os.environ:
+            os.environ[key] = value.strip().strip("'").strip('"')
 
 
 def _base_url() -> str:
@@ -63,900 +99,983 @@ def _base_url() -> str:
     return f"http://127.0.0.1:{os.environ.get('ATLAS_HOST_PORT', '8080')}"
 
 
-def _token() -> str:
-    token = os.environ.get("ATLAS_AGENT_TOKEN", "").strip()
-    if not token:
-        _die("ATLAS_AGENT_TOKEN is required")
-    return token
+DEFAULT_MAX_FILE_BYTES = 2_000_000
 
 
 @dataclass
-class GrepArgs:
+class Setup:
+    watch: List[str] = field(default_factory=lambda: ["."])
+    exclude: List[str] = field(default_factory=list)
+    areas: Dict[str, List[str]] = field(default_factory=dict)
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+
+
+def _flow_list(raw: str) -> List[str]:
+    return [item.strip().strip("'\"") for item in raw.split(",") if item.strip()]
+
+
+def _parse_setup_fallback(text: str) -> dict:
+    """Minimal reader for the keys used here, when PyYAML is not installed."""
+    data: dict = {"index": {}, "grep": {}, "areas": {}}
+    section: Optional[str] = None
+    list_target: Optional[List[str]] = None
+    for raw in text.splitlines():
+        line = raw.split(" #", 1)[0].rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+        if stripped.startswith("- ") and list_target is not None:
+            list_target.append(stripped[2:].strip().strip("'\""))
+            continue
+        list_target = None
+        if indent == 0:
+            key, _, rest = stripped.partition(":")
+            section = key
+            if key == "exclude":
+                data["exclude"] = _flow_list(rest.strip()[1:-1]) if rest.strip().startswith("[") else []
+                list_target = data["exclude"]
+            continue
+        key, _, rest = stripped.partition(":")
+        rest = rest.strip()
+        if section == "areas":
+            match = re.search(r"paths:\s*\[([^\]]*)\]", rest)
+            if match:
+                data["areas"][key] = {"paths": _flow_list(match.group(1))}
+        elif section in ("index", "grep") and key in ("watch", "exclude"):
+            target = data[section].setdefault(key, [])
+            if rest.startswith("["):
+                target.extend(_flow_list(rest[1:-1]))
+            else:
+                list_target = target
+    return data
+
+
+def _load_setup(root: Path) -> Setup:
+    path = root / ".atlas" / "setup.yaml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return Setup()
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text) or {}
+    except ImportError:
+        data = _parse_setup_fallback(text)
+    index = data.get("index") or {}
+    grep = data.get("grep") or {}
+    areas = {}
+    for name, spec in (data.get("areas") or {}).items():
+        paths = (spec or {}).get("paths") or [] if isinstance(spec, dict) else []
+        areas[str(name)] = [str(p).strip("/") for p in paths]
+    max_bytes = grep.get("max_file_bytes")
+    if max_bytes is None:
+        max_bytes = DEFAULT_MAX_FILE_BYTES
+    try:
+        max_file_bytes = int(max_bytes)
+    except (TypeError, ValueError):
+        max_file_bytes = DEFAULT_MAX_FILE_BYTES
+    return Setup(
+        watch=[str(w).strip("/") or "." for w in (index.get("watch") or ["."])],
+        exclude=[str(p) for p in (data.get("exclude") or [])] + [str(p) for p in (grep.get("exclude") or [])],
+        areas=areas,
+        max_file_bytes=max(1, max_file_bytes),
+    )
+
+
+# --------------------------------------------------------------------------- argv
+
+
+@dataclass
+class Opts:
     patterns: List[str] = field(default_factory=list)
-    paths: List[str] = field(default_factory=list)
+    operands: List[str] = field(default_factory=list)
+    passthrough: List[str] = field(default_factory=list)
     ignore_case: bool = False
     word: bool = False
     line_regexp: bool = False
-    invert: bool = False
     line_number: bool = False
     with_filename: Optional[bool] = None
     count: bool = False
     files_with_matches: bool = False
-    files_without_match: bool = False
     only_matching: bool = False
-    byte_offset: bool = False
-    max_count: Optional[int] = None
-    context_before: int = 0
-    context_after: int = 0
     quiet: bool = False
+    no_messages: bool = False
     recursive: bool = False
-    extended_regexp: bool = False
-    fixed_strings: bool = False
-    basic_regexp: bool = False
-    null_output: bool = False
-    null_data: bool = False
-    color: str = "auto"
-    label: str = "(standard input)"
+    syntax: str = "basic"  # basic | extended | fixed | perl
+    max_count: Optional[int] = None
+    before: int = 0
+    after: int = 0
+    color: bool = False
+    null: bool = False
     include_globs: List[str] = field(default_factory=list)
     exclude_globs: List[str] = field(default_factory=list)
     exclude_dirs: List[str] = field(default_factory=list)
-    include_tests: bool = False
+    areas: List[str] = field(default_factory=list)
     include_vendor: bool = False
-    area: Optional[str] = None
-    limit: int = DEFAULT_LIMIT
-    text_all: bool = False
-    binary_without_match: bool = False
-    binary_files: str = "binary"
-    no_messages: bool = False
-    devices: str = "read"
-    directories: str = "read"
-    follow_symlinks: Optional[bool] = None
-    decompress: bool = False
-    help: bool = False
-    version: bool = False
+    nodes: bool = False
 
 
-def _need_arg(flag: str, value: Optional[str], argv: List[str], i: int) -> Tuple[str, int]:
-    if value is not None:
-        return value, i
-    if i >= len(argv):
-        _die(f"option requires an argument -- {flag.lstrip('-')}")
-    return argv[i], i + 1
+NO_ARG_SHORT = {
+    "i": "ignore_case", "y": "ignore_case", "w": "word", "x": "line_regexp", "n": "line_number",
+    "c": "count", "l": "files_with_matches", "o": "only_matching", "q": "quiet", "s": "no_messages",
+    "r": "recursive", "R": "recursive", "E": "extended", "F": "fixed", "G": "basic", "P": "perl",
+    "H": "with_filename", "h": "no_filename", "I": None, "a": None, "U": None,
+}
+NO_ARG_LONG = {
+    "ignore-case": "i", "word-regexp": "w", "line-regexp": "x", "line-number": "n", "count": "c",
+    "files-with-matches": "l", "only-matching": "o", "quiet": "q", "silent": "q", "no-messages": "s",
+    "recursive": "r", "dereference-recursive": "R", "extended-regexp": "E", "fixed-strings": "F",
+    "basic-regexp": "G", "perl-regexp": "P", "with-filename": "H", "no-filename": "h", "text": "a",
+    "binary": "U", "null": None, "line-buffered": None,
+}
+ARG_SHORT = {"e", "f", "m", "A", "B", "C", "d"}
+ARG_LONG = {
+    "regexp": "e", "file": "f", "max-count": "m", "after-context": "A", "before-context": "B",
+    "context": "C", "directories": "d", "include": None, "exclude": None, "exclude-dir": None,
+}
 
 
-def _need_int(flag: str, value: Optional[str], argv: List[str], i: int) -> Tuple[int, int]:
-    raw, i = _need_arg(flag, value, argv, i)
-    try:
-        return int(raw), i
-    except ValueError:
-        _die(f"invalid number for {flag}: {raw}")
+def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], List[str], bool, bool]:
+    """Remove Atlas-only options (anywhere before `--`). Returns grep argv, areas, vendor, nodes."""
+    grep_argv: List[str] = []
+    areas: List[str] = []
+    include_vendor = nodes = False
+    items = list(argv)
+    i = 0
+    while i < len(items):
+        token = items[i]
+        i += 1
+        if token == "--":
+            grep_argv.extend(items[i - 1:])
+            break
+        if token == "--area" and i < len(items):
+            areas.extend(_flow_list(items[i]))
+            i += 1
+        elif token.startswith("--area="):
+            areas.extend(_flow_list(token.split("=", 1)[1]))
+        elif token == "--include-vendor":
+            include_vendor = True
+        elif token == "--nodes":
+            nodes = True
+        else:
+            grep_argv.append(token)
+    return grep_argv, areas, include_vendor, nodes
+
+
+def _apply_flag(opts: Opts, name: Optional[str]) -> None:
+    if name is None:
+        return
+    if name in ("extended", "fixed", "basic", "perl"):
+        opts.syntax = name
+    elif name == "with_filename":
+        opts.with_filename = True
+    elif name == "no_filename":
+        opts.with_filename = False
+    else:
+        setattr(opts, name, True)
 
 
 def _read_patterns_file(path: str) -> List[str]:
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        return Path(path).read_text(encoding="utf-8", errors="surrogateescape").splitlines()
     except OSError as exc:
-        _die(f"{path}: {exc}")
-    return [line.rstrip("\n") for line in text.splitlines() if line != ""]
+        raise Delegate(str(exc)) from exc
 
 
-def _set_flag(args: GrepArgs, name: str) -> None:
-    if name in ("i", "y", "ignore-case"):
-        args.ignore_case = True
-    elif name in ("w", "word-regexp"):
-        args.word = True
-    elif name in ("x", "line-regexp"):
-        args.line_regexp = True
-    elif name in ("v", "invert-match"):
-        args.invert = True
-    elif name in ("n", "line-number"):
-        args.line_number = True
-    elif name in ("H", "with-filename"):
-        args.with_filename = True
-    elif name in ("h", "no-filename"):
-        args.with_filename = False
-    elif name in ("c", "count"):
-        args.count = True
-    elif name in ("l", "files-with-matches"):
-        args.files_with_matches = True
-    elif name in ("L", "files-without-match"):
-        args.files_without_match = True
-    elif name in ("o", "only-matching"):
-        args.only_matching = True
-    elif name in ("b", "byte-offset"):
-        args.byte_offset = True
-    elif name in ("q", "quiet", "silent"):
-        args.quiet = True
-    elif name in ("r", "R", "recursive"):
-        args.recursive = True
-        args.directories = "recurse"
-    elif name in ("E", "extended-regexp"):
-        args.extended_regexp = True
-        args.fixed_strings = False
-    elif name in ("F", "fixed-strings"):
-        args.fixed_strings = True
-        args.extended_regexp = False
-        args.basic_regexp = False
-    elif name in ("G", "basic-regexp"):
-        args.basic_regexp = True
-        args.fixed_strings = False
-    elif name in ("a", "text"):
-        args.text_all = True
-        args.binary_files = "text"
-    elif name == "I":
-        args.binary_without_match = True
-        args.binary_files = "without-match"
-    elif name in ("U", "binary"):
-        args.binary_files = "binary"
-    elif name in ("s", "no-messages"):
-        args.no_messages = True
-    elif name == "null":
-        args.null_output = True
-    elif name in ("z", "null-data"):
-        args.null_data = True
-    elif name in ("Z", "decompress", "J", "bz2decompress", "M", "lzma", "X", "xz"):
-        args.decompress = True
-    elif name in ("V", "version"):
-        args.version = True
-    elif name == "help":
-        args.help = True
-    elif name == "include-tests":
-        args.include_tests = True
-    elif name == "include-vendor":
-        args.include_vendor = True
-    elif name in ("O", "p"):
-        args.follow_symlinks = False
-    elif name == "S":
-        args.follow_symlinks = True
-    elif name in ("u", "mmap", "line-buffered"):
-        pass
-    else:
-        _die(f"invalid option -- {name}")
+def _int(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise Delegate(f"invalid number {value}") from exc
 
 
-def parse_argv(argv: Sequence[str]) -> GrepArgs:
-    args = GrepArgs()
-    i = 0
+def _apply_arg(opts: Opts, short: Optional[str], long_name: str, value: str) -> None:
+    if short == "e":
+        opts.patterns.append(value)
+        return
+    if short == "f":
+        opts.patterns.extend(_read_patterns_file(value))
+        return
+    if short == "m":
+        opts.max_count = _int(value)
+    elif short == "A":
+        opts.after = _int(value)
+    elif short == "B":
+        opts.before = _int(value)
+    elif short == "C":
+        opts.before = opts.after = _int(value)
+    elif short == "d":
+        if value == "recurse":
+            opts.recursive = True
+        elif value != "read":
+            raise Delegate(f"--directories={value}")
+    elif long_name == "include":
+        opts.include_globs.append(value)
+    elif long_name == "exclude":
+        opts.exclude_globs.append(value)
+    elif long_name == "exclude-dir":
+        opts.exclude_dirs.append(value)
+    opts.passthrough.append(f"--{long_name}={value}" if short is None else f"-{short}{value}")
+
+
+def parse_argv(argv: Sequence[str]) -> Opts:
+    opts = Opts()
     items = list(argv)
+    positional: List[str] = []
+    i = 0
     while i < len(items):
         token = items[i]
         i += 1
-
         if token == "--":
-            args.paths.extend(items[i:])
+            positional.extend(items[i:])
             break
-
         if token.startswith("--"):
-            key, _, attached = token.partition("=")
-            value: Optional[str] = attached if _ else None
-            if key in ("--regexp",):
-                val, i = _need_arg(key, value, items, i)
-                args.patterns.append(val)
-            elif key == "--file":
-                val, i = _need_arg(key, value, items, i)
-                args.patterns.extend(_read_patterns_file(val))
-            elif key == "--max-count":
-                num, i = _need_int(key, value, items, i)
-                args.max_count = num
-            elif key == "--after-context":
-                num, i = _need_int(key, value, items, i)
-                args.context_after = num
-            elif key == "--before-context":
-                num, i = _need_int(key, value, items, i)
-                args.context_before = num
-            elif key == "--context":
-                num, i = _need_int(key, value, items, i)
-                args.context_before = args.context_after = num
-            elif key in ("--color", "--colour"):
-                if value is not None:
-                    args.color = value
-                elif i < len(items) and items[i] in ("never", "always", "auto"):
-                    args.color = items[i]
+            key, has_value, value = token[2:].partition("=")
+            if key in ("color", "colour"):
+                mode = value if has_value else "auto"
+                if mode not in ("auto", "always", "never"):
+                    raise Delegate(token)
+                opts.color = mode == "always" or (mode == "auto" and sys.stdout.isatty())
+                opts.passthrough.append(f"--color={mode}")
+            elif key in NO_ARG_LONG and not has_value:
+                if key == "null":
+                    opts.null = True
+                    opts.passthrough.append("--null")
+                elif NO_ARG_LONG[key] is not None:
+                    short = NO_ARG_LONG[key]
+                    _apply_flag(opts, NO_ARG_SHORT[short])
+                    opts.passthrough.append(f"-{short}")
+            elif key in ARG_LONG:
+                if not has_value:
+                    if i >= len(items):
+                        raise Delegate(token)
+                    value = items[i]
                     i += 1
-                else:
-                    args.color = "auto"
-            elif key == "--label":
-                val, i = _need_arg(key, value, items, i)
-                args.label = val
-            elif key == "--include":
-                val, i = _need_arg(key, value, items, i)
-                args.include_globs.append(val)
-            elif key == "--exclude":
-                val, i = _need_arg(key, value, items, i)
-                args.exclude_globs.append(val)
-            elif key == "--exclude-dir":
-                val, i = _need_arg(key, value, items, i)
-                args.exclude_dirs.append(val)
-            elif key == "--devices":
-                val, i = _need_arg(key, value, items, i)
-                args.devices = val
-            elif key == "--directories":
-                val, i = _need_arg(key, value, items, i)
-                args.directories = val
-                if val == "recurse":
-                    args.recursive = True
-            elif key == "--binary-files":
-                val, i = _need_arg(key, value, items, i)
-                args.binary_files = val
-                args.text_all = val == "text"
-                args.binary_without_match = val == "without-match"
-            elif key == "--area":
-                val, i = _need_arg(key, value, items, i)
-                args.area = val
-            elif key == "--limit":
-                num, i = _need_int(key, value, items, i)
-                args.limit = max(1, min(100, num))
-            elif key.startswith("--") and key[2:]:
-                _set_flag(args, key[2:])
+                _apply_arg(opts, ARG_LONG[key], key, value)
             else:
-                _die(f"unrecognized option '{token}'")
+                raise Delegate(token)
             continue
-
         if token.startswith("-") and token != "-":
             cluster = token[1:]
+            if cluster.isdigit():
+                opts.before = opts.after = int(cluster)
+                opts.passthrough.append(f"-C{cluster}")
+                continue
             j = 0
             while j < len(cluster):
                 ch = cluster[j]
                 j += 1
-                if ch == "e":
-                    rest = cluster[j:]
-                    if rest:
-                        args.patterns.append(rest)
-                        break
-                    val, i = _need_arg("-e", None, items, i)
-                    args.patterns.append(val)
-                elif ch == "f":
-                    rest = cluster[j:]
-                    if rest:
-                        args.patterns.extend(_read_patterns_file(rest))
-                        break
-                    val, i = _need_arg("-f", None, items, i)
-                    args.patterns.extend(_read_patterns_file(val))
-                elif ch == "m":
-                    rest = cluster[j:]
-                    num, i = _need_int("-m", rest or None, items, i)
-                    args.max_count = num
-                    break
-                elif ch == "A":
-                    rest = cluster[j:]
-                    num, i = _need_int("-A", rest or None, items, i)
-                    args.context_after = num
-                    break
-                elif ch == "B":
-                    rest = cluster[j:]
-                    num, i = _need_int("-B", rest or None, items, i)
-                    args.context_before = num
-                    break
-                elif ch == "C":
-                    rest = cluster[j:]
-                    num, i = _need_int("-C", rest or None, items, i)
-                    args.context_before = args.context_after = num
-                    break
-                elif ch == "D":
-                    rest = cluster[j:]
-                    val, i = _need_arg("-D", rest or None, items, i)
-                    args.devices = val
-                    break
-                elif ch == "d":
-                    rest = cluster[j:]
-                    val, i = _need_arg("-d", rest or None, items, i)
-                    args.directories = val
-                    if val == "recurse":
-                        args.recursive = True
+                if ch in NO_ARG_SHORT:
+                    _apply_flag(opts, NO_ARG_SHORT[ch])
+                    opts.passthrough.append(f"-{ch}")
+                elif ch in ARG_SHORT:
+                    value = cluster[j:]
+                    if not value:
+                        if i >= len(items):
+                            raise Delegate(token)
+                        value = items[i]
+                        i += 1
+                    _apply_arg(opts, ch, ch, value)
                     break
                 else:
-                    _set_flag(args, ch)
+                    raise Delegate(f"-{ch}")
             continue
-
-        if not args.patterns:
-            args.patterns.append(token)
-        else:
-            args.paths.append(token)
-            args.paths.extend(items[i:])
-            break
-    return args
-
-
-def _regex_mode(args: GrepArgs) -> bool:
-    if args.fixed_strings:
-        return False
-    return args.extended_regexp or args.basic_regexp
+        positional.append(token)
+    if not opts.patterns:
+        if not positional:
+            raise Delegate("no pattern")
+        opts.patterns.append(positional.pop(0))
+    opts.operands = positional
+    # grep: a newline inside a pattern separates patterns.
+    opts.patterns = [p for raw in opts.patterns for p in raw.split("\n")]
+    return opts
 
 
-def _compile_pattern(pattern: str, args: GrepArgs) -> re.Pattern[str]:
-    flags = re.IGNORECASE if args.ignore_case else 0
-    if args.fixed_strings or not _regex_mode(args):
-        body = re.escape(pattern)
-    else:
-        body = pattern
-    if args.word and not args.line_regexp:
-        body = rf"\b(?:{body})\b"
-    if args.line_regexp:
-        body = rf"^(?:{body})$"
-    try:
-        return re.compile(body, flags)
-    except re.error as exc:
-        _die(f"invalid pattern: {exc}")
-        raise
+# --------------------------------------------------------------------------- regex
 
 
-def _atlas_query(pattern: str, args: GrepArgs) -> Tuple[str, bool]:
-    """Return (query, force_regex) for atlas_grep."""
-    if args.line_regexp:
-        if args.fixed_strings or not _regex_mode(args):
-            return f"^{re.escape(pattern)}$", True
-        return f"^(?:{pattern})$", True
-    return pattern, _regex_mode(args)
+META = set(".^$|?*+()[]{}\\")
 
 
-def _path_globs(args: GrepArgs) -> List[str]:
-    globs: List[str] = []
-    globs.extend(args.include_globs)
-    for g in args.exclude_globs:
-        globs.append(g if g.startswith("!") else f"!{g}")
-    for d in args.exclude_dirs:
-        pat = d.strip("/")
-        globs.extend([f"!{pat}", f"!{pat}/**", f"!*/{pat}", f"!*/{pat}/**"])
-    if _path_prefix(args):
-        return globs
-    for path in args.paths:
-        p = path.rstrip("/")
-        if any(ch in p for ch in "*?[{"):
-            globs.append(p)
-        else:
-            path_obj = Path(p)
-            if path_obj.suffix or (path_obj.exists() and path_obj.is_file()):
-                globs.extend([p, f"**/{p}"])
+def _escape(text: str) -> str:
+    """Escape for both the Rust regex engine and Python re (no escaping of plain punctuation)."""
+    return "".join("\\" + ch if ch in META else ch for ch in text)
+
+
+def _bre_to_ere(pattern: str, basic: bool) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                if pattern[j] == "[" and j + 1 < n and pattern[j + 1] in ":.=":
+                    close = pattern.find(pattern[j + 1] + "]", j + 2)
+                    j = close + 2 if close != -1 else j + 1
+                else:
+                    j += 1
+            out.append(pattern[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if nxt in "<>":
+                out.append(r"\b")
+            elif basic and nxt in "(){}|+?":
+                out.append(nxt)
             else:
-                globs.extend([f"{p}/**", f"**/{p}/**", p])
-    return globs
+                out.append("\\" + nxt)
+            i += 2
+            continue
+        if basic and ch in "(){}|+?":
+            out.append("\\" + ch)
+        elif basic and ch == "*" and (not out or out[-1] in ("(", "^", "|")):
+            out.append(r"\*")
+        elif basic and ch == "^" and out and out[-1] != "(":
+            out.append(r"\^")  # BRE: `^` anchors only at the start
+        elif basic and ch == "$" and i + 1 < n and pattern[i + 1:i + 3] != "\\)":
+            out.append(r"\$")  # BRE: `$` anchors only at the end — `$this->db` is literal
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
-def _path_prefix(args: GrepArgs) -> Optional[str]:
-    if len(args.paths) != 1:
-        return None
-    if args.include_globs or args.exclude_globs or args.exclude_dirs:
-        return None
-    p = args.paths[0].rstrip("/")
-    if any(ch in p for ch in "*?[{"):
-        return None
-    return p
+@dataclass
+class Query:
+    text: str
+    regex: bool
+    local: re.Pattern
 
 
-def _page_limit(args: GrepArgs, cap: int = 200) -> int:
-    limit = args.limit
-    if args.max_count is not None:
-        limit = min(limit, max(1, args.max_count))
-    return max(1, min(cap, limit))
+def build_query(opts: Opts) -> Query:
+    if any(p == "" for p in opts.patterns):
+        raise Delegate("empty pattern")
+    if opts.syntax == "fixed":
+        parts = [(_escape(p), False, p) for p in opts.patterns]
+    else:
+        parts = []
+        for p in opts.patterns:
+            converted = _bre_to_ere(p, opts.syntax == "basic")
+            is_regex = any(ch in META for ch in converted)
+            parts.append((converted, is_regex, p if not is_regex else converted))
+    if len(parts) == 1 and not parts[0][1] and not opts.line_regexp:
+        text, regex = parts[0][2], False
+        body = _escape(text)
+    else:
+        body = "|".join(f"(?:{rx})" for rx, _, _ in parts) if len(parts) > 1 else parts[0][0]
+        if opts.line_regexp:
+            body = f"^(?:{body})$"
+        text, regex = body, True
+    local_body = body
+    if opts.word and not opts.line_regexp:
+        local_body = rf"(?<![A-Za-z0-9_])(?:{body})(?![A-Za-z0-9_])"
+    try:
+        local = re.compile(local_body, re.IGNORECASE if opts.ignore_case else 0)
+    except re.error as exc:
+        raise Delegate(f"pattern for local matching: {exc}") from exc
+    return Query(text=text, regex=regex, local=local)
 
 
-def _context(args: GrepArgs) -> int:
-    return max(0, min(ATLAS_CONTEXT_MAX, max(args.context_before, args.context_after)))
+# --------------------------------------------------------------------------- Atlas MCP
 
 
-def _grep_output_mode(args: GrepArgs) -> str:
-    if args.files_with_matches or args.files_without_match:
-        return "files_with_matches"
-    if args.count and not args.invert:
-        return "count"
-    return "content"
-
-
-def _search_payload(pattern: str, args: GrepArgs, cursor: Optional[str]) -> dict:
-    mode = "text" if args.word and not args.line_regexp else "substring"
-    payload = {
-        "query": pattern,
-        "withGrep": True,
-        "mode": mode,
-        "limit": _page_limit(args, cap=100),
-        "include_tests": args.include_tests,
-    }
-    if args.area:
-        payload["area"] = args.area
-    if cursor:
-        payload["cursor"] = cursor
-    return payload
-
-
-def _grep_payload(pattern: str, args: GrepArgs, cursor: Optional[str]) -> dict:
-    query, force_regex = _atlas_query(pattern, args)
-    payload = {
-        "query": query,
-        "regex": force_regex,
-        "case_sensitive": not args.ignore_case,
-        "word": bool(args.word and not args.line_regexp),
-        "include_tests": args.include_tests,
-        "include_vendor": args.include_vendor,
-        "output": _grep_output_mode(args),
-        "context": _context(args),
-        "limit": _page_limit(args),
-    }
-    if args.area:
-        payload["area"] = args.area
-    prefix = _path_prefix(args)
-    if prefix:
-        payload["path_prefix"] = prefix
-    globs = _path_globs(args)
-    if globs:
-        payload["path_glob"] = globs if len(globs) != 1 else globs[0]
-    if cursor:
-        payload["cursor"] = cursor
-    return payload
-
-
-def _mcp_call(name: str, arguments: dict, no_messages: bool = False) -> str:
+def _mcp_call(name: str, arguments: dict) -> str:
+    token = os.environ.get("ATLAS_AGENT_TOKEN", "").strip()
+    if not token:
+        raise AtlasError("ATLAS_AGENT_TOKEN is not set")
     url = f"{_base_url()}/mcp"
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    ).encode("utf-8")
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode("utf-8"),
+        data=body,
         method="POST",
         headers={
-            "Authorization": f"Bearer {_token()}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
         },
     )
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
-            body = response.read().decode("utf-8", errors="replace")
+            raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        msg = f"HTTP {exc.code} from {url}: {detail or exc.reason}"
-        if no_messages:
-            raise SystemExit(EXIT_ERROR) from exc
-        _die(msg)
-    except urllib.error.URLError as exc:
-        if no_messages:
-            raise SystemExit(EXIT_ERROR) from exc
-        _die(f"cannot reach {url}: {exc.reason}")
-
-    if body.lstrip().startswith("event:") or "\ndata:" in body or body.startswith("data:"):
-        chunks = [line[5:].lstrip() for line in body.splitlines() if line.startswith("data:")]
-        body = "\n".join(chunks) if chunks else body
+        raise AtlasError(f"HTTP {exc.code} from {url}: {detail or exc.reason}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise AtlasError(f"cannot reach {url}: {exc}") from exc
+    if raw.lstrip().startswith(("event:", "data:")):
+        raw = "\n".join(line[5:].lstrip() for line in raw.splitlines() if line.startswith("data:"))
     try:
-        message = json.loads(body)
-    except json.JSONDecodeError:
-        _die(f"non-JSON MCP response: {body[:300]}")
+        message = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AtlasError(f"non-JSON MCP response: {raw[:200]}") from exc
     if "error" in message:
-        _die(f"MCP error: {message['error'].get('message', message['error'])}")
+        raise AtlasError(f"MCP error: {message['error'].get('message', message['error'])}")
     result = message.get("result") or {}
-    if result.get("isError"):
-        _die(_content_text(result) or f"{name} failed")
-    return _content_text(result)
-
-
-def _content_text(result: dict) -> str:
-    parts = [
+    text = "\n".join(
         str(block.get("text") or "")
         for block in (result.get("content") or [])
         if isinstance(block, dict) and block.get("type") == "text"
-    ]
-    if parts:
-        return "\n".join(parts)
-    if isinstance(result.get("text"), str):
-        return result["text"]
-    return ""
-
-
-def _next_cursor(text: str, header_prefix: str, key: str = "next_cursor=") -> Optional[str]:
-    for line in text.splitlines():
-        if line.startswith(header_prefix) and key in line:
-            return line.split(key, 1)[1].split()[0]
-    return None
-
-
-def _strip_grep_supplement(text: str) -> str:
-    out: List[str] = []
-    skipping = False
-    for line in text.splitlines():
-        if line.startswith("# grep supplement"):
-            skipping = True
-            continue
-        if skipping:
-            if line.startswith("# ") and not line.startswith(("# skipped", "# error")):
-                skipping = False
-                out.append(line)
-            continue
-        out.append(line)
-    return "\n".join(out).rstrip()
-
-
-def _search_nodes(pattern: str, args: GrepArgs) -> str:
-    chunks: List[str] = []
-    cursor = None
-    for _ in range(MAX_PAGES):
-        text = _mcp_call(
-            "atlas_search",
-            _search_payload(pattern, args, cursor),
-            no_messages=args.no_messages,
-        )
-        chunks.append(_strip_grep_supplement(text))
-        cursor = _next_cursor(text, "# search ")
-        if not cursor:
-            break
-    return "\n".join(c for c in chunks if c).rstrip()
-
-
-def _grep_pages(pattern: str, args: GrepArgs) -> str:
-    chunks: List[str] = []
-    cursor = None
-    total = 0
-    for _ in range(MAX_PAGES):
-        text = _mcp_call(
-            "atlas_grep",
-            _grep_payload(pattern, args, cursor),
-            no_messages=args.no_messages,
-        )
-        chunks.append(text.rstrip())
-        total += sum(1 for ln in text.splitlines() if ln and not ln.startswith("#"))
-        cursor = _next_cursor(text, "# grep ")
-        if not cursor:
-            break
-        if args.max_count is not None and total >= args.max_count:
-            break
-    return "\n".join(c for c in chunks if c).rstrip()
-
-
-_HIT_RE = re.compile(r"^(?P<path>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?:(?P<text>.*)$")
-_CTX_RE = re.compile(r"^(?P<path>[^:]+)-(?P<line>\d+)-(?P<text>.*)$")
-_COUNT_RE = re.compile(r"^(?P<path>[^:]+):(?P<count>\d+)$")
+    )
+    if result.get("isError"):
+        raise AtlasError(text or f"{name} failed")
+    return text
 
 
 @dataclass
-class Hit:
-    path: str
-    line: int
-    col: Optional[int]
-    text: str
-    is_context: bool = False
+class AtlasResult:
+    files: List[str] = field(default_factory=list)  # files with a match, in Atlas order
+    skipped: List[str] = field(default_factory=list)  # files Atlas did not scan (too large)
 
 
-def _trim_text(raw: str) -> str:
-    return raw[1:] if raw.startswith(" ") else raw
+def atlas_files(arguments: dict) -> AtlasResult:
+    """Remote discovery via atlas_grep files_with_matches (ATLAS_GREP_REMOTE=1)."""
+    result = AtlasResult()
+    cursor: Optional[str] = None
+    seen = set()
+    for _ in range(MAX_PAGES):
+        args = dict(arguments, output="files_with_matches", limit=PAGE_LIMIT)
+        if cursor:
+            args["cursor"] = cursor
+        text = _mcp_call("atlas_grep", args)
+        next_cursor = None
+        incomplete = False
+        for line in text.splitlines():
+            if line.startswith("# grep "):
+                incomplete = " incomplete" in f" {line} "
+                if "next_cursor=" in line:
+                    next_cursor = line.split("next_cursor=", 1)[1].split()[0]
+                continue
+            if line.startswith("# error"):
+                raise AtlasError(line[2:])
+            if line.startswith("# skipped "):
+                result.skipped.append(line[len("# skipped "):].rsplit(" ", 1)[0])
+                continue
+            if line and not line.startswith("#"):
+                result.files.append(line)
+        if incomplete and not next_cursor:
+            raise AtlasError("atlas_grep returned an incomplete result")
+        if not next_cursor or next_cursor in seen:
+            break
+        seen.add(next_cursor)
+        cursor = next_cursor
+    else:
+        raise AtlasError("too many result pages")
+    return result
 
 
-def _parse_hits(text: str) -> Tuple[List[Hit], List[str], Dict[str, int]]:
-    hits: List[Hit] = []
-    files: List[str] = []
-    counts: Dict[str, int] = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        m = _HIT_RE.match(line)
-        if m:
-            hits.append(
-                Hit(
-                    path=m.group("path"),
-                    line=int(m.group("line")),
-                    col=int(m.group("col")) if m.group("col") else None,
-                    text=_trim_text(m.group("text")),
-                )
-            )
-            continue
-        m = _CTX_RE.match(line)
-        if m:
-            hits.append(
-                Hit(
-                    path=m.group("path"),
-                    line=int(m.group("line")),
-                    col=None,
-                    text=_trim_text(m.group("text")),
-                    is_context=True,
-                )
-            )
-            continue
-        m = _COUNT_RE.match(line)
-        if m:
-            counts[m.group("path")] = int(m.group("count"))
-            continue
-        if ":" not in line:
-            files.append(line)
-    return hits, files, counts
-
-
-def _use_color(args: GrepArgs) -> bool:
-    if args.color == "never" or args.quiet:
+def _excluded_path(rel: str, setup: Setup) -> bool:
+    if not rel:
         return False
-    if args.color == "always":
+    if any(part in ALWAYS_SKIPPED for part in rel.split("/")):
         return True
-    return sys.stdout.isatty()
+    if Path(rel).name.startswith(".env"):
+        return True
+    return any(_glob_match(rel, pattern) for pattern in setup.exclude)
 
 
-def _colorize(text: str, pattern: re.Pattern[str], args: GrepArgs) -> str:
-    if not _use_color(args):
-        return text
-    return pattern.sub(lambda m: f"\033[01;31m{m.group(0)}\033[0m", text)
+def _area_allows(rel: str, opts: Opts, setup: Setup, operand: Operand) -> bool:
+    areas = opts.areas or ([operand.area] if operand.area else [])
+    if not areas:
+        return True
+    prefixes: List[str] = []
+    for name in areas:
+        prefixes.extend(setup.areas.get(name) or [])
+    if not prefixes:
+        return True
+    return any(_under(rel, p) for p in prefixes)
 
 
-def _byte_offset(path: str, line_no: int) -> Optional[int]:
+def local_files(root: Path, setup: Setup, operand: Operand, opts: Opts) -> AtlasResult:
+    """List candidate files under the operand using setup.yaml scope (no MCP)."""
+    result = AtlasResult()
+    if not operand.is_dir:
+        if not _path_selected(operand.rel, opts) or not _area_allows(operand.rel, opts, setup, operand):
+            return result
+        full = root / operand.rel
+        try:
+            size = full.stat().st_size
+        except OSError:
+            return result
+        if size > setup.max_file_bytes:
+            result.skipped.append(operand.rel)
+        else:
+            result.files.append(operand.rel)
+        return result
+
+    start = root / operand.rel if operand.rel else root
+    if operand.rel == "":
+        # Project root: walk watch dirs only (and vendor when requested).
+        starts = []
+        for watch in setup.watch:
+            if watch == ".":
+                starts = [root]
+                break
+            starts.append(root / watch)
+        if opts.include_vendor and starts != [root]:
+            starts.append(root / "vendor")
+    else:
+        starts = [start]
+
+    seen: set = set()
+    for base in starts:
+        if not base.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel_dir = os.path.relpath(dirpath, root)
+            rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name not in ALWAYS_SKIPPED
+                and not _excluded_path(f"{rel_dir}/{name}" if rel_dir else name, setup)
+            ]
+            if not opts.include_vendor and (rel_dir == "vendor" or rel_dir.startswith("vendor/")):
+                dirnames[:] = []
+                continue
+            for name in filenames:
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if rel in seen or _excluded_path(rel, setup):
+                    continue
+                if operand.rel and not _under(rel, operand.rel):
+                    continue
+                if not _area_allows(rel, opts, setup, operand):
+                    continue
+                if not _path_selected(rel, opts):
+                    continue
+                seen.add(rel)
+                full = root / rel
+                try:
+                    size = full.stat().st_size
+                except OSError:
+                    continue
+                if size > setup.max_file_bytes:
+                    result.skipped.append(rel)
+                else:
+                    result.files.append(rel)
+    result.files.sort()
+    result.skipped.sort()
+    return result
+
+
+# --------------------------------------------------------------------------- operands
+
+
+def _glob_match(path: str, pattern: str) -> bool:
+    """Atlas exclude semantics: path prefix, `*` crosses `/`, a pattern without `/` matches a name."""
+    parts = path.split("/")
+    for k in range(1, len(parts) + 1):
+        if fnmatch.fnmatchcase("/".join(parts[:k]), pattern):
+            return True
+    if "/" not in pattern:
+        return any(fnmatch.fnmatchcase(part, pattern) for part in parts)
+    return False
+
+
+def _under(path: str, base: str) -> bool:
+    return base == "" or path == base or path.startswith(base + "/")
+
+
+@dataclass
+class Operand:
+    given: Optional[str]  # None: no operand, -r searches the current directory
+    rel: str  # project-root relative, "" for the root
+    is_dir: bool
+    atlas: bool
+    area: Optional[str] = None
+
+    def display(self, root: Path, path: str) -> str:
+        if self.given is None:
+            return os.path.relpath(root / path, Path.cwd())
+        if not self.is_dir:
+            return self.given
+        sub = path[len(self.rel) + 1:] if self.rel else path
+        return self.given.rstrip("/") + "/" + sub if self.given.rstrip("/") else "/" + sub
+
+
+def classify(given: Optional[str], root: Path, setup: Setup, opts: Opts) -> Operand:
+    # resolve(): on macOS /var → /private/var, so abspath alone can look outside the root.
+    root = root.resolve()
+    absolute = Path(given if given is not None else ".").resolve()
+    is_dir = absolute.is_dir()
+    if not absolute.exists():
+        return Operand(given, "", False, atlas=False)
+    if is_dir and not opts.recursive:
+        raise Delegate("directory operand without -r")
     try:
-        data = Path(path).read_bytes()
+        rel = absolute.relative_to(root).as_posix()
+    except ValueError:
+        return Operand(given, str(absolute), is_dir, atlas=False)
+    if rel == ".":
+        rel = ""
+    if rel and (
+        any(_glob_match(rel, p) for p in setup.exclude)
+        or any(part in ALWAYS_SKIPPED for part in rel.split("/"))
+        or Path(rel).name.startswith(".env")
+    ):
+        return Operand(given, rel, is_dir, atlas=False)
+    watched = rel == "" or rel == "vendor" or rel.startswith("vendor/") or any(
+        w == "." or _under(rel, w) for w in setup.watch
+    )
+    if not watched:
+        return Operand(given, rel, is_dir, atlas=False)
+    area = next((name for name, paths in setup.areas.items() for p in paths if rel and _under(rel, p)), None)
+    return Operand(given, rel, is_dir, atlas=True, area=area)
+
+
+def _path_selected(path: str, opts: Opts) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    if opts.include_globs and not any(
+        fnmatch.fnmatchcase(name, g) or fnmatch.fnmatchcase(path, g) for g in opts.include_globs
+    ):
+        return False
+    if any(fnmatch.fnmatchcase(name, g) or fnmatch.fnmatchcase(path, g) for g in opts.exclude_globs):
+        return False
+    dirs = path.split("/")[:-1]
+    for g in opts.exclude_dirs:
+        g = g.rstrip("/")
+        if any(fnmatch.fnmatchcase(d, g) for d in dirs):
+            return False
+        if "/" in g and any(fnmatch.fnmatchcase("/".join(dirs[:k]), g) for k in range(1, len(dirs) + 1)):
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------- output
+
+
+class Printer:
+    def __init__(self, opts: Opts, query: Query, show_filename: bool) -> None:
+        self.opts = opts
+        self.query = query
+        self.show = show_filename
+        self.out = sys.stdout.buffer
+        self.printed_group = False
+        self.matched = False
+
+    def write(self, text: str) -> None:
+        self.out.write(text.encode("utf-8", errors="surrogateescape"))
+
+    def _color(self, code: str, text: str) -> str:
+        return f"\033[{code}m\033[K{text}\033[m\033[K" if self.opts.color else text
+
+    def _prefix(self, name: str, line_no: Optional[int], sep: str) -> str:
+        bits = ""
+        if self.show:
+            bits = self._color("35", name) + ("\0" if self.opts.null else self._color("36", sep))
+        if line_no is not None and self.opts.line_number:
+            bits += self._color("32", str(line_no)) + self._color("36", sep)
+        return bits
+
+    def _highlight(self, text: str) -> str:
+        if not self.opts.color:
+            return text
+        return self.query.local.sub(lambda m: self._color("01;31", m.group(0)) if m.group(0) else "", text)
+
+    def file_lines(self, name: str, lines: List[str], numbers: List[int]) -> None:
+        if not numbers:
+            return
+        self.matched = True
+        if self.opts.quiet:
+            return
+
+        def text_of(n: int) -> str:
+            return lines[n - 1]
+
+        if self.opts.only_matching:
+            for n in numbers:
+                for match in self.query.local.finditer(text_of(n)):
+                    if match.group(0):
+                        self.write(self._prefix(name, n, ":") + self._color("01;31", match.group(0)) + "\n")
+            return
+        before, after = self.opts.before, self.opts.after
+        total = len(lines)
+        matched = set(numbers)
+        groups: List[List[int]] = []
+        for n in numbers:
+            start = max(1, n - before)
+            end = min(total, n + after)
+            if groups and start <= groups[-1][-1] + 1:
+                groups[-1].extend(range(groups[-1][-1] + 1, end + 1))
+            else:
+                groups.append(list(range(start, end + 1)))
+        for group in groups:
+            if (before or after) and self.printed_group:
+                self.write(self._color("36", "--") + "\n")
+            self.printed_group = True
+            for n in group:
+                if n in matched:
+                    self.write(self._prefix(name, n, ":") + self._highlight(text_of(n)) + "\n")
+                else:
+                    self.write(self._prefix(name, n, "-") + text_of(n) + "\n")
+
+    def count(self, name: str, value: int) -> None:
+        if value:
+            self.matched = True
+        if self.opts.quiet:
+            return
+        self.write((self._prefix(name, None, ":") if self.show else "") + f"{value}\n")
+
+    def file_name(self, name: str) -> None:
+        self.matched = True
+        if not self.opts.quiet:
+            self.write(self._color("35", name) + ("\0" if self.opts.null else "\n"))
+
+    def flush(self) -> None:
+        self.out.flush()
+
+
+def _read_lines(path: Path) -> Optional[List[str]]:
+    try:
+        data = path.read_bytes()
     except OSError:
         return None
-    offset = 0
-    current = 1
-    for piece in data.splitlines(keepends=True):
-        if current == line_no:
-            return offset
-        offset += len(piece)
-        current += 1
-    return None
+    text = data.decode("utf-8", errors="surrogateescape")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
-def _show_filename(args: GrepArgs, multi_file: bool) -> bool:
-    if args.with_filename is not None:
-        return args.with_filename
-    return multi_file
+# --------------------------------------------------------------------------- system grep
 
 
-def _format_content_line(hit: Hit, pattern: re.Pattern[str], args: GrepArgs, multi_file: bool) -> str:
-    path = args.label if hit.path in ("-", "") else hit.path
-    show_file = _show_filename(args, multi_file)
-    texts: List[str]
-    if args.only_matching and not hit.is_context:
-        found = pattern.findall(hit.text)
-        if not found:
-            return ""
-        texts = [p if isinstance(p, str) else "".join(p) for p in found]
-    else:
-        texts = [hit.text if hit.is_context else _colorize(hit.text, pattern, args)]
-
-    sep = "-" if hit.is_context else ":"
-    lines_out: List[str] = []
-    for text in texts:
-        if args.only_matching and not hit.is_context:
-            text = _colorize(text, pattern, args)
-        chunks: List[str] = []
-        if show_file:
-            chunks.append(path)
-        if args.line_number:
-            chunks.append(str(hit.line))
-        if args.byte_offset and not hit.is_context:
-            off = _byte_offset(path, hit.line)
-            if off is not None:
-                chunks.append(str(off))
-        if args.null_output and show_file:
-            head = f"{path}\0"
-            rest_bits = []
-            if args.line_number:
-                rest_bits.append(str(hit.line))
-            if args.byte_offset and not hit.is_context and _byte_offset(path, hit.line) is not None:
-                rest_bits.append(str(_byte_offset(path, hit.line)))
-            mid = sep.join(rest_bits)
-            lines_out.append(f"{head}{mid}{sep}{text}" if mid else f"{head}{text}")
-            continue
-        if chunks:
-            lines_out.append(sep.join(chunks) + sep + text)
-        else:
-            lines_out.append(text)
-    return "\n".join(lines_out)
+def _system_grep() -> str:
+    me = Path(__file__).resolve()
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory or ".") / "grep"
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve() != me:
+            return str(candidate)
+    found = shutil.which("grep")
+    if not found:
+        print("atlas-grep: system grep not found", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR)
+    return found
 
 
-def _collect_files(args: GrepArgs) -> List[str]:
-    files: List[str] = []
-    roots = args.paths or ["."]
-    for raw in roots:
-        p = Path(raw)
-        if p.is_dir() or (args.recursive and not p.exists()):
-            base = p if p.is_dir() else Path(".")
-            for root, dirs, names in os.walk(base):
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if d not in set(args.exclude_dirs) | {".git", ".hg", ".svn", ".atlas", ".idea"}
-                ]
-                for name in names:
-                    files.append(str(Path(root) / name))
-        elif p.exists():
-            files.append(str(p))
-        elif not args.no_messages:
-            print(f"atlas-grep: {raw}: No such file or directory", file=sys.stderr)
-    return files
+def _run_system_grep(opts: Opts, paths: List[str], show_filename: bool) -> int:
+    if not paths:
+        return EXIT_NO_MATCH
+    argv = [_system_grep(), *opts.passthrough, "-H" if show_filename else "-h"]
+    for pattern in opts.patterns:
+        argv += ["-e", pattern]
+    argv += ["--", *paths]
+    sys.stdout.flush()
+    return subprocess.call(argv)
 
 
-def _invert_local(pattern: re.Pattern[str], args: GrepArgs) -> Tuple[str, bool]:
-    files = _collect_files(args)
-    multi = len(files) > 1
-    out: List[str] = []
-    matched_any = False
-    for path in files:
-        try:
-            content = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            if not args.no_messages:
-                print(f"atlas-grep: {path}: {exc}", file=sys.stderr)
-            continue
-        sep = "\0" if args.null_data else "\n"
-        file_has_match = False
-        local: List[str] = []
-        for idx, line in enumerate(content.split(sep), 1):
-            if pattern.search(line):
-                file_has_match = True
-                continue
-            hit = Hit(path=path, line=idx, col=None, text=line)
-            formatted = _format_content_line(hit, pattern, args, multi)
-            if formatted:
-                local.append(formatted)
-            if args.max_count is not None and len(local) >= args.max_count:
-                break
-        if args.files_with_matches:
-            if not file_has_match:
-                out.append(path)
-                matched_any = True
-        elif args.count:
-            out.append(f"{path}:{len(local)}" if multi or args.with_filename is not False else str(len(local)))
-            matched_any = matched_any or bool(local)
-        else:
-            out.extend(local)
-            matched_any = matched_any or bool(local)
-        if args.quiet and matched_any:
-            return "", True
-    sep = "\0" if args.null_output and args.files_with_matches else "\n"
-    return sep.join(out), matched_any
+# --------------------------------------------------------------------------- main
 
 
-def _same_path(a: str, b: str) -> bool:
-    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+def _atlas_arguments(query: Query, opts: Opts, operand: Operand) -> dict:
+    arguments: dict = {
+        "query": query.text,
+        "regex": query.regex,
+        "case_sensitive": not opts.ignore_case,
+        "word": bool(opts.word and not opts.line_regexp),
+        "include_tests": True,
+        "include_vendor": opts.include_vendor or operand.rel == "vendor" or operand.rel.startswith("vendor/"),
+        "context": 0,
+    }
+    if operand.rel:
+        arguments["path_prefix"] = operand.rel + ("/" if operand.is_dir else "")
+    areas = opts.areas or ([operand.area] if operand.area else [])
+    if areas:
+        arguments["area"] = areas if len(areas) > 1 else areas[0]
+    if opts.include_globs:
+        arguments["path_glob"] = [g if g.startswith("*") else "*" + g for g in opts.include_globs]
+    return arguments
 
 
-def _render(search_text: str, grep_text: str, pattern: str, args: GrepArgs) -> Tuple[str, bool]:
-    rx = _compile_pattern(pattern, args)
-    if args.invert:
-        return _invert_local(rx, args)
+def _combined_arguments(query: Query, opts: Opts, operands: List[Operand]) -> dict:
+    """One atlas_grep call for several operands: `*` crosses `/`, so `dir/*` is the whole subtree."""
+    arguments = _atlas_arguments(query, opts, Operand(None, "", True, atlas=True))
+    arguments["include_vendor"] = opts.include_vendor or any(
+        o.rel == "vendor" or o.rel.startswith("vendor/") for o in operands
+    )
+    arguments.pop("path_glob", None)  # --include is applied locally to the returned files
+    if all(o.rel for o in operands):
+        arguments["path_glob"] = [_glob_escape(o.rel) + ("/*" if o.is_dir else "") for o in operands]
+    return arguments
 
-    hits, files, counts = _parse_hits(grep_text)
-    node_body = "\n".join(ln for ln in search_text.splitlines() if ln and not ln.startswith("#"))
-    node_hits, _, _ = _parse_hits(node_body)
 
-    if args.quiet:
-        return "", bool(hits or node_hits or files or counts)
+def _glob_escape(path: str) -> str:
+    return re.sub(r"([*?\[\]{}])", r"[\1]", path)
 
-    if args.files_without_match:
-        matched = set(files) | {h.path for h in hits} | {h.path for h in node_hits} | set(counts)
-        all_files = _collect_files(args)
-        missing = [f for f in all_files if not any(_same_path(f, m) for m in matched)]
-        sep = "\0" if args.null_output else "\n"
-        return sep.join(missing), bool(missing)
 
-    if args.files_with_matches:
-        paths: List[str] = []
-        seen = set()
-        for p in list(files) + [h.path for h in hits] + [h.path for h in node_hits] + list(counts):
-            if p not in seen:
-                seen.add(p)
-                paths.append(p)
-        sep = "\0" if args.null_output else "\n"
-        return sep.join(paths), bool(paths)
-
-    if args.count:
-        tallies: Dict[str, int] = dict(counts)
-        for h in hits:
-            if not h.is_context:
-                tallies[h.path] = tallies.get(h.path, 0) + 1
-        for h in node_hits:
-            tallies[h.path] = tallies.get(h.path, 0) + 1
-        if args.max_count is not None:
-            tallies = {p: min(c, args.max_count) for p, c in tallies.items()}
-        multi = len(tallies) > 1 or bool(args.paths) or args.with_filename is True
-        lines = []
-        for path, c in tallies.items():
-            if not multi and args.with_filename is not True:
-                lines.append(str(c))
-            else:
-                lines.append(f"{path}:{c}")
-        return "\n".join(lines), bool(tallies)
-
-    multi = len({h.path for h in hits} | {h.path for h in node_hits}) > 1 or bool(args.paths)
-    out: List[str] = []
-    for line in search_text.splitlines():
-        if line.startswith("#"):
-            out.append(line)
-            continue
-        m = _HIT_RE.match(line)
-        if not m:
-            continue
-        hit = Hit(
-            path=m.group("path"),
-            line=int(m.group("line")),
-            col=int(m.group("col")) if m.group("col") else None,
-            text=_trim_text(m.group("text")),
-        )
-        # Graph node lines: keep atlas `path:line: …` shape unless -h/-o ask otherwise.
-        if args.only_matching:
-            formatted = _format_content_line(hit, rx, args, multi)
-        else:
-            show_file = _show_filename(args, multi)
-            bits: List[str] = []
-            if show_file:
-                bits.append(hit.path)
-            if args.line_number or show_file:
-                # Without -n grep still prints path:line when filename shown via atlas nodes.
-                bits.append(str(hit.line))
-            prefix = ":".join(bits) + ":" if bits else ""
-            formatted = prefix + _colorize(hit.text, rx, args)
-        if formatted:
-            out.append(formatted)
-
-    emitted = 0
-    for hit in hits:
-        if args.max_count is not None and not hit.is_context and emitted >= args.max_count:
+def _print_nodes(query: Query, opts: Opts, operands: List[Operand], printer: Printer) -> None:
+    if opts.quiet or opts.count or opts.files_with_matches:
+        return
+    arguments: dict = {
+        "query": opts.patterns[0],
+        "mode": "text" if opts.word else "substring",
+        "limit": 100,
+        "include_tests": True,
+    }
+    if opts.areas:
+        arguments["area"] = opts.areas
+    lines: List[str] = []
+    cursor = None
+    for _ in range(20):
+        if cursor:
+            arguments["cursor"] = cursor
+        text = _mcp_call("atlas_search", arguments)
+        cursor = None
+        for line in text.splitlines():
+            if line.startswith("# search ") and "next_cursor=" in line:
+                cursor = line.split("next_cursor=", 1)[1].split()[0]
+            elif line and not line.startswith("#"):
+                path = line.split(":", 1)[0]
+                if any(o.atlas and _under(path, o.rel) for o in operands):
+                    lines.append(line)
+        if not cursor:
             break
-        formatted = _format_content_line(hit, rx, args, multi)
-        if not formatted:
+    if lines:
+        printer.write("# atlas nodes\n" + "\n".join(lines) + "\n")
+
+
+def run(opts: Opts, root: Path, setup: Setup) -> int:
+    query = build_query(opts)
+    givens: List[Optional[str]] = opts.operands or [None]
+    if any(g == "-" for g in givens) or (not opts.operands and not opts.recursive):
+        raise Delegate("stdin")
+    operands = [classify(g, root, setup, opts) for g in givens]
+    if opts.with_filename is not None:
+        show = opts.with_filename
+    else:
+        # BSD grep and ugrep (Claude Code's grep) name the file under -r even for one file operand;
+        # GNU grep would not.
+        show = len(givens) > 1 or opts.recursive
+
+    # Local walk by default (setup.yaml scope). ATLAS_GREP_REMOTE=1 uses atlas_grep instead.
+    remote = os.environ.get("ATLAS_GREP_REMOTE", "").strip() not in ("", "0", "false", "no")
+    answers: List[Optional[AtlasResult]] = []
+    if remote:
+        atlas_ops = [o for o in operands if o.atlas]
+        shared = AtlasResult()
+        if len(atlas_ops) == 1:
+            shared = atlas_files(_atlas_arguments(query, opts, atlas_ops[0]))
+        elif atlas_ops:
+            shared = atlas_files(_combined_arguments(query, opts, atlas_ops))
+        answers = [
+            AtlasResult(
+                files=[f for f in shared.files if _under(f, o.rel)],
+                skipped=[f for f in shared.skipped if _under(f, o.rel)],
+            )
+            if o.atlas
+            else None
+            for o in operands
+        ]
+    else:
+        answers = [
+            local_files(root, setup, o, opts) if o.atlas else None for o in operands
+        ]
+
+    printer = Printer(opts, query, show)
+    errors = False
+    fallback_matched = False
+    for operand, answer in zip(operands, answers):
+        if opts.quiet and (printer.matched or fallback_matched):
+            break
+        if answer is None:
+            if not os.path.exists(os.path.abspath(operand.given or ".")):
+                if not opts.no_messages:
+                    print(f"atlas-grep: {operand.given}: No such file or directory", file=sys.stderr)
+                errors = True
+                continue
+            printer.flush()
+            code = _run_system_grep(opts, [operand.given or "."], show)
+            fallback_matched |= code == 0
+            errors |= code > 1
             continue
-        # If -n not set and single file without filename, strip path but keep text only?
-        if not args.line_number and not _show_filename(args, multi) and not hit.is_context:
-            # classic grep: only the line text
-            text = hit.text if hit.is_context else _colorize(hit.text, rx, args)
-            if args.only_matching:
-                out.append(formatted)
+        for path in answer.files:
+            if not _under(path, operand.rel) or not _path_selected(path, opts):
+                continue
+            name = operand.display(root, path)
+            if opts.quiet or opts.files_with_matches:
+                printer.file_name(name)
+                if opts.quiet:
+                    break
+                continue
+            lines = _read_lines(root / path)
+            if lines is None:
+                if not opts.no_messages:
+                    print(f"atlas-grep: {name}: cannot read", file=sys.stderr)
+                errors = True
+                continue
+            numbers = [n for n, text in enumerate(lines, 1) if query.local.search(text)]
+            if opts.max_count is not None:
+                numbers = numbers[: max(0, opts.max_count)]
+            if opts.count:
+                printer.count(name, len(numbers))
             else:
-                out.append(text if not args.byte_offset else formatted)
-        else:
-            out.append(formatted)
-        if not hit.is_context:
-            emitted += 1
+                printer.file_lines(name, lines, numbers)
+        if opts.count and not operand.is_dir and operand.rel not in answer.files:
+            printer.count(operand.display(root, operand.rel), 0)
+        extra = [operand.display(root, p) for p in answer.skipped if _under(p, operand.rel)]
+        if extra and not (opts.quiet and printer.matched):
+            printer.flush()
+            code = _run_system_grep(opts, extra, show)
+            fallback_matched |= code == 0
+            errors |= code > 1
+    if opts.nodes:
+        _print_nodes(query, opts, operands, printer)
+    printer.flush()
+    matched = printer.matched or fallback_matched
+    if opts.quiet and matched:
+        return EXIT_MATCH
+    if errors:
+        return EXIT_ERROR
+    return EXIT_MATCH if matched else EXIT_NO_MATCH
 
-    return "\n".join(out).rstrip(), bool(hits or node_hits)
 
-
-def _usage() -> str:
-    return """usage: atlas-grep.py [OPTION]... PATTERN [FILE]...
-Grep-compatible frontend for Code Atlas.
-
-  atlas_search withGrep=true  → graph nodes
-  atlas_grep                  → text hits (mapped engine flags)
-
-Matching:  -e -f -i -w -x -E -F -G -m --include --exclude --exclude-dir PATH
-Output:    -n -H -h -c -l -L -o -b -v -q -A -B -C --color --label --null -z
-Atlas:     --area --include-tests --include-vendor --limit
-Accepted:  -r -R -a -I -U -s -O -p -S -Z -J -M -X -u -d -D --mmap --line-buffered
-"""
+def _delegate(grep_argv: List[str], reason: Optional[str], quiet_errors: bool) -> None:
+    if reason and os.environ.get("ATLAS_GREP_DEBUG"):
+        print(f"atlas-grep: system grep ({reason})", file=sys.stderr)
+    elif reason and not quiet_errors and "invalid regex" not in reason:
+        print(f"atlas-grep: using system grep: {reason}", file=sys.stderr)
+    sys.stdout.flush()
+    grep = _system_grep()
+    os.execv(grep, [grep, *grep_argv])
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    _load_dotenv(Path.cwd())
-    args = parse_argv(argv)
-
-    if args.help:
-        print(_usage())
-        return EXIT_MATCH
-    if args.version:
-        print("atlas-grep.py (Code Atlas grep frontend)")
-        return EXIT_MATCH
-    if not args.patterns:
-        print(_usage(), file=sys.stderr)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    grep_argv, areas, include_vendor, nodes = _split_atlas_flags(raw)
+    root = _project_root()
+    if root is None:
+        _delegate(grep_argv, "no .atlas directory above the current one", False)
+    _load_env(root)
+    setup = _load_setup(root)
+    try:
+        opts = parse_argv(grep_argv)
+    except Delegate as exc:
+        _delegate(grep_argv, str(exc) if os.environ.get("ATLAS_GREP_DEBUG") else None, True)
         return EXIT_ERROR
-
-    any_hits = False
-    outputs: List[str] = []
-    for pattern in args.patterns:
-        search_text = _search_nodes(pattern, args)
-        grep_text = _grep_pages(pattern, args)
-        rendered, hits = _render(search_text, grep_text, pattern, args)
-        any_hits = any_hits or hits
-        if rendered:
-            outputs.append(rendered)
-        if args.quiet and any_hits:
-            break
-
-    if not args.quiet and outputs:
-        body = "\n\n".join(outputs)
-        if args.null_data:
-            sys.stdout.buffer.write(body.encode("utf-8").replace(b"\n", b"\0"))
-            sys.stdout.buffer.write(b"\0")
-        else:
-            sys.stdout.write(body)
-            sys.stdout.write("\n")
-
-    return EXIT_MATCH if any_hits else EXIT_NO_MATCH
+    unknown = [a for a in areas if a not in setup.areas]
+    if unknown:
+        print(f"atlas-grep: unknown area {', '.join(unknown)}; known: {', '.join(setup.areas)}", file=sys.stderr)
+        return EXIT_ERROR
+    opts.areas, opts.include_vendor, opts.nodes = areas, include_vendor, nodes
+    try:
+        return run(opts, root, setup)
+    except Delegate as exc:
+        _delegate(grep_argv, str(exc) if os.environ.get("ATLAS_GREP_DEBUG") else None, True)
+    except AtlasError as exc:
+        _delegate(grep_argv, str(exc), opts.no_messages)
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":
