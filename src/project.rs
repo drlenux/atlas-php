@@ -102,10 +102,12 @@ impl SourceWalk<'_> {
 
     /// When `under` is set (atlas_grep `path_prefix`), walk only that file or subtree.
     ///
-    /// The prefix is clipped to the same roots as a full walk (`watch_dirs`, plus `vendor`
-    /// when `include_vendor`, otherwise `declaration_paths`). Library roots stay in
-    /// `declaration_paths` with `include_vendor = false` so `excluded()` allows them and
-    /// the walker does not open all of `vendor/`.
+    /// The prefix is clipped to the same roots as a full walk: `watch_dirs`, plus `vendor`
+    /// when `include_vendor`. `declaration_paths` are for indexing only — grep does not
+    /// treat them as an implicit vendor allow-list; callers must pass `include_vendor`.
+    /// When the prefix is under vendor, it is stored as `declaration_paths` with
+    /// `include_vendor = false` so `excluded()` allows that subtree without opening all
+    /// of `vendor/`.
     pub fn list_paths_under(&self, under: Option<&str>) -> Result<Vec<String>, String> {
         let under = under
             .map(|p| p.trim_end_matches('/'))
@@ -115,7 +117,7 @@ impl SourceWalk<'_> {
                 let library_roots = if self.include_vendor {
                     vec!["vendor".to_owned()]
                 } else {
-                    self.declaration_paths.to_vec()
+                    Vec::new()
                 };
                 (
                     clip_roots(self.watch_dirs, prefix),
@@ -126,7 +128,8 @@ impl SourceWalk<'_> {
             None => (
                 self.watch_dirs.to_vec(),
                 self.include_vendor,
-                self.declaration_paths.to_vec(),
+                // Grep scope ignores declaration_paths; indexing uses Config directly.
+                Vec::new(),
             ),
         };
         let config = Config {

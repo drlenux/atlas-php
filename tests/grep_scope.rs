@@ -178,7 +178,7 @@ fn path_prefix_outside_watch_scans_nothing() {
 }
 
 #[test]
-fn path_prefix_under_declaration_paths_is_scanned() {
+fn declaration_paths_do_not_imply_grep_without_include_vendor() {
     let root = project();
     std::fs::create_dir_all(root.join("vendor/yiisoft/db")).unwrap();
     std::fs::write(
@@ -188,6 +188,7 @@ fn path_prefix_under_declaration_paths_is_scanned() {
     .unwrap();
     let watch = ["deploy".to_owned()];
     let declarations = ["vendor/yiisoft".to_owned()];
+    // declaration_paths are for indexing; grep still needs include_vendor.
     let walk = SourceWalk {
         watch_dirs: &watch,
         declaration_paths: &declarations,
@@ -207,10 +208,8 @@ fn path_prefix_under_declaration_paths_is_scanned() {
             },
         )
         .unwrap();
-    assert!(
-        hit_paths(&page).contains(&"vendor/yiisoft/db/Connection.php".to_owned()),
-        "{page:?}"
-    );
+    assert!(hit_paths(&page).is_empty(), "{page:?}");
+    assert_eq!(page.scope.file_count, 0);
 }
 
 #[test]

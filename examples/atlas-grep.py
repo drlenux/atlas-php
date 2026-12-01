@@ -540,6 +540,22 @@ class AtlasResult:
     skipped: List[str] = field(default_factory=list)  # files Atlas did not scan (too large)
 
 
+def _is_vendor_path(rel: str) -> bool:
+    return (
+        rel == "vendor"
+        or rel.startswith("vendor/")
+        or "/vendor/" in rel
+    )
+
+
+def _remote_vendor_ok(rel: str, opts: Opts, operand: Operand) -> bool:
+    """Without --include-vendor, drop vendor hits (parity with local_files; servers may
+    still return declaration_paths). Explicit vendor/ operands stay allowed."""
+    if opts.include_vendor or operand.rel == "vendor" or operand.rel.startswith("vendor/"):
+        return True
+    return not _is_vendor_path(rel)
+
+
 def atlas_files(arguments: dict) -> AtlasResult:
     """Remote discovery via atlas_grep files_with_matches (ATLAS_GREP_REMOTE=1)."""
     result = AtlasResult()
@@ -976,7 +992,11 @@ def run(opts: Opts, root: Path, setup: Setup) -> int:
             shared = atlas_files(_combined_arguments(query, opts, atlas_ops))
         answers = [
             AtlasResult(
-                files=[f for f in shared.files if _under(f, o.rel)],
+                files=[
+                    f
+                    for f in shared.files
+                    if _under(f, o.rel) and _remote_vendor_ok(f, opts, o)
+                ],
                 skipped=[f for f in shared.skipped if _under(f, o.rel)],
             )
             if o.atlas
