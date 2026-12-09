@@ -295,6 +295,7 @@ async fn mcp_handshake_tools_and_context_are_real_protocol_results() {
             "atlas_grep",
             "atlas_read",
             "atlas_correct",
+            "atlas_docs",
             "atlas_batch"
         ]
     );
@@ -693,6 +694,7 @@ async fn mcp_grep_and_read_cover_live_sources() {
         body.lines().skip(1).collect::<Vec<_>>(),
         [
             "# w.php:2-3",
+            "# in: method pay w.php:2-9 | id=method:pay",
             "2: class Wallet {",
             "3:   function pay() { return 1; }"
         ]

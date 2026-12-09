@@ -41,7 +41,7 @@ Change: `openspec/changes/active-query-and-builtins`.
 2. `builtin_php_methods_are_external_with_their_return_types` (PLUGIN-15) упал. После реализации упал ещё раз из-за ошибки в таблице: методы были объявлены у интерфейса `Throwable`, а не у `Exception`. Исправлено, тест проходит.
 3. Проверка «только объявления» перенесена в `AnalysisOptions::declaration_only` (было два одинаковых правила в плагинах).
 
-Замер на `slotor777` — в `openspec/changes/active-query-and-builtins/tasks.md`.
+Замер на `slotor777` — в `openspec/changes/archive/2026-12-09-active-query-and-builtins/tasks.md`.
 
 ```sh
 cargo test --locked    # 186 passed

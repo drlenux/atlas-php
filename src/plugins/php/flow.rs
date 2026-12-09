@@ -2632,6 +2632,28 @@ impl Scope<'_, '_> {
             if comment.end <= range_start || comment.start >= range_end {
                 continue;
             }
+            // File scopes and outer closures also span nested function bodies.
+            // Only the innermost owner indexes a comment in such a body.
+            if self.project.functions.values().any(|function| {
+                function.unit == self.function.unit
+                    && function.id != self.function.id
+                    && function.body.is_some_and(|(start, end)| {
+                        start >= body_start
+                            && end <= body_end
+                            && self
+                                .unit
+                                .tokens
+                                .get(start)
+                                .is_some_and(|t| t.start <= comment.start)
+                            && self
+                                .unit
+                                .tokens
+                                .get(end.saturating_sub(1))
+                                .is_some_and(|t| t.end >= comment.end)
+                    })
+            }) {
+                continue;
+            }
             if !comment_signal(&comment.text) {
                 continue;
             }

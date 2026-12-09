@@ -1,20 +1,66 @@
 #!/usr/bin/env bash
 # Installs the Code Atlas agent hints into a consumer project (never edits its code):
 #   .atlas/hooks/php-search-hint.sh   soft PreToolUse hook
-#   .atlas/atlas-grep.py              grep CLI → local walk by setup.yaml (fallback: system grep)
+#   .atlas/atlas-grep.py              grep CLI → local walk by setup.yaml (fallback: .atlas/grep.local)
+#   .atlas/grep.local                 symlink: system grep, or ast-grep for atlas-grep.py --ast/--rule
 #   .claude/skills/atlas-navigation/  navigation skill
 #   .claude/settings.json             hook registration, only if the file does not exist
 #   .cursor/hooks.json                Cursor hook registration, only if the file does not exist
-# Usage: examples/install-agent-hints.sh /path/to/project
+# Usage: examples/install-agent-hints.sh [--search=grep|ast-grep] /path/to/project
+#   --search omitted: an existing .atlas/grep.local is kept, otherwise it links the system grep.
+#   --search=ast-grep needs ast-grep on PATH (brew install ast-grep | cargo install ast-grep --locked).
 set -euo pipefail
 
-project="${1:?usage: $0 /path/to/project}"
+usage="usage: $0 [--search=grep|ast-grep] /path/to/project"
+search=""
+project=""
+for arg in "$@"; do
+  case "$arg" in
+    --search=grep | --search=ast-grep) search="${arg#--search=}" ;;
+    --search=*) echo "unknown backend ${arg#--search=}; $usage" >&2; exit 1 ;;
+    -*) echo "unknown option $arg; $usage" >&2; exit 1 ;;
+    *) project="$arg" ;;
+  esac
+done
+[[ -n "$project" ]] || { echo "$usage" >&2; exit 1; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -d "$project" ]] || { echo "not a directory: $project" >&2; exit 1; }
+
+# Prints the binary for .atlas/grep.local. ast-grep is checked by version: on Linux
+# /usr/bin/sg is shadow-utils, not ast-grep.
+backend_binary() {
+  local candidate
+  if [[ "$1" == grep ]]; then
+    command -v grep
+    return
+  fi
+  for candidate in ast-grep sg; do
+    candidate="$(command -v "$candidate" || true)"
+    if [[ -n "$candidate" ]] && "$candidate" --version 2>/dev/null | grep -q '^ast-grep'; then
+      echo "$candidate"
+      return
+    fi
+  done
+  echo "ast-grep not found on PATH: brew install ast-grep, or cargo install ast-grep --locked" >&2
+  return 1
+}
+
+link="$project/.atlas/grep.local"
+if [[ -z "$search" && ( -e "$link" || -L "$link" ) ]]; then
+  target=""
+else
+  target="$(backend_binary "${search:-grep}")"
+fi
 
 install -d "$project/.atlas/hooks" "$project/.claude/skills" "$project/.cursor"
 install -m 0755 "$here/hooks/php-search-hint.sh" "$project/.atlas/hooks/php-search-hint.sh"
 install -m 0755 "$here/atlas-grep.py" "$project/.atlas/atlas-grep.py"
+if [[ -n "$target" ]]; then
+  ln -sfn "$target" "$link"
+  echo "linked $link -> $target"
+else
+  echo "kept $link -> $(readlink "$link")"
+fi
 rm -rf "$project/.claude/skills/atlas-navigation"
 cp -R "$here/skills/atlas-navigation" "$project/.claude/skills/atlas-navigation"
 

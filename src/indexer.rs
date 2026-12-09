@@ -472,14 +472,12 @@ impl IndexCoordinator {
     }
 }
 
-/// Keep facts whose path passes `keep`, and drop edges that pointed at nodes we
-/// just discarded (cross-path inject such as Yii `provides` → view `$var`).
+/// Keep facts published by this scope. Edge targets outside it may already be
+/// stored; the service checks their existence during publication.
 fn retain_snapshot_paths(snapshot: &mut GraphSnapshot, keep: impl Fn(&str) -> bool) {
-    let produced: BTreeSet<String> = snapshot.nodes.iter().map(|n| n.id.clone()).collect();
     snapshot.diagnostics.retain(|d| keep(&d.path));
     snapshot.edges.retain(|e| keep(&e.span.path));
     snapshot.nodes.retain(|n| keep(&n.span.path));
-    retain_edge_endpoints(snapshot, &produced);
 }
 
 /// Drop nodes/edges from failed paths but keep their diagnostics (parse evidence).

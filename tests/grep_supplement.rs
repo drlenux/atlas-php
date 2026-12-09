@@ -84,10 +84,10 @@ fn service() -> AtlasService {
     s
 }
 
-fn walk(root: &Path) -> SourceWalk<'_> {
+fn walk<'a>(root: &'a Path, watch_dirs: &'a [String]) -> SourceWalk<'a> {
     SourceWalk {
         project_root: root,
-        watch_dirs: &[],
+        watch_dirs,
         excludes: &[],
         include_vendor: false,
         declaration_paths: &[],
@@ -114,7 +114,7 @@ fn supplement_lines(
     service()
         .grep_supplement(
             &root,
-            walk(&root),
+            walk(&root, &[".".into()]),
             &SupplementRequest {
                 search: &search,
                 grep_cursor,
@@ -175,7 +175,7 @@ fn excluded_test_paths_still_cover_their_lines() {
     let page = service()
         .grep_supplement(
             &root,
-            walk(&root),
+            walk(&root, &[".".into()]),
             &SupplementRequest {
                 search: &search,
                 grep_cursor: None,

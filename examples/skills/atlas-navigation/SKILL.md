@@ -135,6 +135,7 @@ createCommand/findBySql литералы (+ concat только из string lite
 | Класс по короткому имени | `search Name kinds:["class"] mode:"symbol"` — **всегда** `kinds` |
 | `Class::method` | `search "UserBonus::closeBonus" mode:"symbol"` |
 | Текст/комменты/конфиг | `atlas_grep` или `withGrep:true` |
+| Форма кода PHP (многострочный вызов, `try` без `catch`) | `.atlas/atlas-grep.py --ast '$M->save(false)' -n .` — только если `.atlas/grep.local` ведёт на ast-grep |
 | JS/CSS/переводы/git | shell Grep / git — не Atlas |
 
 ID собирай явно: `class:…`, `method:…::f`, `property:…::$x`, `table:public.t`,

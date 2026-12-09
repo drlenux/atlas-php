@@ -244,7 +244,7 @@ fn edit_of_a_caller_publishes_edges_into_unchanged_files() {
         .iter()
         .filter(|e| e.kind == "calls" && e.to.as_deref() == Some("method:app\\A::run"))
         .count();
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 2, "{context:#?}");
 }
 
 #[test]

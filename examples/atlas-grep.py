@@ -28,6 +28,14 @@ Atlas-only options:
   --area=NAME[,NAME]  limit to areas of .atlas/setup.yaml (an operand inside an area passes it itself)
   --include-vendor    search vendor/ too when the operand is the project root
   --nodes             after the grep output, print graph nodes: class, resolution, short conditions
+  --ast=PATTERN       structural PHP search with an ast-grep pattern, e.g. '$M->save(false)'
+  --rule=FILE         structural search with an ast-grep YAML rule
+    Both need .atlas/grep.local -> ast-grep and search the same setup.yaml scope (-r implied).
+    Supported: -n -H -h -l -c -q -A/-B/-C --include/--exclude/--exclude-dir --color --area
+    --include-vendor; -c counts matches. Other options are an error (exit 2), never grep.
+
+Backend: the fallback grep is .atlas/grep.local (a symlink made by install-agent-hints.sh) when
+it is not ast-grep; otherwise the system grep from PATH.
 
 ENV: ATLAS_AGENT_TOKEN / ATLAS_HOST_PORT / ATLAS_URL for `--nodes` or ATLAS_GREP_REMOTE;
      unset ones are read from <root>/.atlas/.env.
@@ -35,6 +43,7 @@ ENV: ATLAS_AGENT_TOKEN / ATLAS_HOST_PORT / ATLAS_URL for `--nodes` or ATLAS_GREP
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -53,6 +62,9 @@ MAX_PAGES = 2000
 MCP_PROTOCOL_VERSION = "2025-11-25"
 ALWAYS_SKIPPED = {".git", ".idea", ".vscode", "node_modules", ".atlas"}
 ATLAS_ONLY_FLAGS = {"--nodes", "--include-vendor"}
+ATLAS_VALUE_FLAGS = {"--area", "--ast", "--rule"}
+GREP_LOCAL = "grep.local"
+AST_BATCH = 1000  # paths per ast-grep call: keeps argv far below ARG_MAX
 
 
 class Delegate(Exception):
@@ -61,6 +73,10 @@ class Delegate(Exception):
 
 class AtlasError(Exception):
     """Atlas could not answer; the whole call goes to the system grep."""
+
+
+class AstError(Exception):
+    """`--ast` / `--rule` cannot run; never handed to grep (grep cannot read the pattern)."""
 
 
 # --------------------------------------------------------------------------- project / env
@@ -237,11 +253,32 @@ ARG_LONG = {
 }
 
 
-def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], List[str], bool, bool]:
-    """Remove Atlas-only options (anywhere before `--`). Returns grep argv, areas, vendor, nodes."""
+@dataclass
+class AtlasFlags:
+    areas: List[str] = field(default_factory=list)
+    include_vendor: bool = False
+    nodes: bool = False
+    ast: Optional[str] = None
+    rule: Optional[str] = None
+
+    @property
+    def structural(self) -> bool:
+        return self.ast is not None or self.rule is not None
+
+
+def _set_value_flag(flags: AtlasFlags, name: str, value: str) -> None:
+    if name == "--area":
+        flags.areas.extend(_flow_list(value))
+    elif name == "--ast":
+        flags.ast = value
+    else:
+        flags.rule = value
+
+
+def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], AtlasFlags]:
+    """Remove Atlas-only options (anywhere before `--`). Returns grep argv and the options."""
     grep_argv: List[str] = []
-    areas: List[str] = []
-    include_vendor = nodes = False
+    flags = AtlasFlags()
     items = list(argv)
     i = 0
     while i < len(items):
@@ -250,18 +287,19 @@ def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], List[str], bool,
         if token == "--":
             grep_argv.extend(items[i - 1:])
             break
-        if token == "--area" and i < len(items):
-            areas.extend(_flow_list(items[i]))
+        name, has_value, value = token.partition("=")
+        if name in ATLAS_VALUE_FLAGS and not has_value and i < len(items):
+            value, has_value = items[i], "="
             i += 1
-        elif token.startswith("--area="):
-            areas.extend(_flow_list(token.split("=", 1)[1]))
+        if name in ATLAS_VALUE_FLAGS and has_value:
+            _set_value_flag(flags, name, value)
         elif token == "--include-vendor":
-            include_vendor = True
+            flags.include_vendor = True
         elif token == "--nodes":
-            nodes = True
+            flags.nodes = True
         else:
             grep_argv.append(token)
-    return grep_argv, areas, include_vendor, nodes
+    return grep_argv, flags
 
 
 def _apply_flag(opts: Opts, name: Optional[str]) -> None:
@@ -873,7 +911,31 @@ def _read_lines(path: Path) -> Optional[List[str]]:
 # --------------------------------------------------------------------------- system grep
 
 
+def _grep_local() -> Optional[Path]:
+    """`.atlas/grep.local`: the backend chosen at install time (symlink to grep or ast-grep)."""
+    root = _project_root()
+    if root is None:
+        return None
+    path = root / ".atlas" / GREP_LOCAL
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+@functools.lru_cache(maxsize=None)
+def _is_ast_grep(path: Path) -> bool:
+    # By version, not by name: on Linux /usr/bin/sg is shadow-utils, not ast-grep.
+    try:
+        version = subprocess.run(
+            [str(path), "--version"], capture_output=True, text=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return version.startswith("ast-grep")
+
+
 def _system_grep() -> str:
+    local = _grep_local()
+    if local is not None and not _is_ast_grep(local):
+        return str(local)
     me = Path(__file__).resolve()
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = Path(directory or ".") / "grep"
@@ -1281,10 +1343,152 @@ def _delegate(grep_argv: List[str], reason: Optional[str], quiet_errors: bool) -
     os.execv(grep, [grep, *grep_argv])
 
 
+# --------------------------------------------------------------------------- structural search
+
+
+# Parsed grep options that have no meaning for an ast-grep pattern.
+AST_UNSUPPORTED = (
+    ("ignore_case", "-i"),
+    ("word", "-w"),
+    ("line_regexp", "-x"),
+    ("only_matching", "-o"),
+    ("max_count", "-m"),
+)
+NEVER_MATCHES = re.compile(r"(?!)")
+
+
+def _ast_tool() -> Path:
+    local = _grep_local()
+    if local is None or not _is_ast_grep(local):
+        raise AstError(
+            f".atlas/{GREP_LOCAL} is not ast-grep; install ast-grep and link it with "
+            "examples/install-agent-hints.sh --search=ast-grep <project>"
+        )
+    return local
+
+
+def _structural_opts(grep_argv: List[str], flags: AtlasFlags, setup: Setup) -> Opts:
+    if flags.ast is not None and flags.rule is not None:
+        raise AstError("use either --ast or --rule")
+    if flags.nodes:
+        raise AstError("--nodes is not supported with --ast/--rule")
+    problem = _unknown_areas(flags.areas, setup)
+    if problem:
+        raise AstError(problem)
+    try:
+        # The structural pattern stands in for the grep pattern, so every positional is an operand.
+        opts = parse_argv(["-e", "ast", *grep_argv])
+    except Delegate as exc:
+        raise AstError(f"option not supported with --ast/--rule: {exc}") from exc
+    used = [flag for name, flag in AST_UNSUPPORTED if getattr(opts, name) not in (False, None)]
+    if opts.syntax != "basic":
+        used.append("-E/-F/-P")
+    if len(opts.patterns) > 1:
+        used.append("-e/-f")
+    if used:
+        raise AstError(f"option not supported with --ast/--rule: {' '.join(used)}")
+    opts.recursive = True
+    opts.areas, opts.include_vendor = flags.areas, flags.include_vendor
+    return opts
+
+
+def _structural_command(tool: Path, flags: AtlasFlags) -> List[str]:
+    if flags.ast is not None:
+        return [str(tool), "run", "--pattern", flags.ast, "--lang", "php", "--json=stream"]
+    return [str(tool), "scan", "--rule", str(flags.rule), "--json=stream"]
+
+
+def _structural_paths(opts: Opts, root: Path, setup: Setup) -> List[str]:
+    """Paths for ast-grep: files of the setup.yaml scope, other operands as given."""
+    paths: List[str] = []
+    for given in opts.operands or [None]:
+        if given == "-":
+            raise AstError("stdin is not supported with --ast/--rule")
+        operand = classify(given, root, setup, opts)
+        if not operand.atlas:
+            if not os.path.exists(given or "."):
+                raise AstError(f"{given}: No such file or directory")
+            paths.append(given or ".")
+            continue
+        answer = local_files(root, setup, operand, opts)
+        paths.extend(operand.display(root, p) for p in sorted(answer.files + answer.skipped))
+    return paths
+
+
+def _structural_matches(command: List[str], paths: List[str]) -> Tuple[Dict[str, List[Tuple[int, int]]], bool]:
+    """1-based line spans per file, in path order; second value: ast-grep reported an error."""
+    order = {os.path.normpath(p): p for p in paths}
+    spans: Dict[str, List[Tuple[int, int]]] = {}
+    failed = False
+    for start in range(0, len(paths), AST_BATCH):
+        sys.stdout.flush()
+        result = subprocess.run(
+            [*command, "--", *paths[start:start + AST_BATCH]], capture_output=True, text=True
+        )
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        failed |= result.returncode not in (0, 1)
+        for raw in result.stdout.splitlines():
+            match = json.loads(raw)
+            name = order.get(os.path.normpath(match["file"]), match["file"])
+            span = match["range"]
+            spans.setdefault(name, []).append((span["start"]["line"] + 1, span["end"]["line"] + 1))
+    return spans, failed
+
+
+def run_structural(flags: AtlasFlags, opts: Opts, root: Path, setup: Setup) -> int:
+    tool = _ast_tool()
+    paths = _structural_paths(opts, root, setup)
+    spans, failed = _structural_matches(_structural_command(tool, flags), paths) if paths else ({}, False)
+    show = opts.with_filename if opts.with_filename is not None else True
+    printer = Printer(opts, Query(text=flags.ast or "", regex=False, local=NEVER_MATCHES), show)
+    for name, found in spans.items():
+        if opts.quiet:
+            printer.matched = True
+            break
+        if opts.files_with_matches:
+            printer.file_name(name)
+        elif opts.count:
+            printer.count(name, len(found))
+        else:
+            lines = _read_lines(Path(name))
+            if lines is None:
+                print(f"atlas-grep: {name}: cannot read", file=sys.stderr)
+                failed = True
+                continue
+            numbers = sorted({n for first, last in found for n in range(first, last + 1)})
+            printer.file_lines(name, lines, numbers)
+    printer.flush()
+    if printer.matched:
+        return EXIT_MATCH
+    return EXIT_ERROR if failed else EXIT_NO_MATCH
+
+
+def main_structural(grep_argv: List[str], flags: AtlasFlags, root: Optional[Path]) -> int:
+    try:
+        if root is None:
+            raise AstError("no .atlas directory above the current one")
+        setup = _load_setup(root)
+        opts = _structural_opts(grep_argv, flags, setup)
+        return run_structural(flags, opts, root, setup)
+    except AstError as exc:
+        print(f"atlas-grep: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _unknown_areas(areas: List[str], setup: Setup) -> Optional[str]:
+    unknown = [a for a in areas if a not in setup.areas]
+    if not unknown:
+        return None
+    return f"unknown area {', '.join(unknown)}; known: {', '.join(setup.areas)}"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    grep_argv, areas, include_vendor, nodes = _split_atlas_flags(raw)
+    grep_argv, flags = _split_atlas_flags(raw)
     root = _project_root()
+    if flags.structural:
+        return main_structural(grep_argv, flags, root)
     if root is None:
         _delegate(grep_argv, "no .atlas directory above the current one", False)
     _load_env(root)
@@ -1294,11 +1498,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Delegate as exc:
         _delegate(grep_argv, str(exc) if os.environ.get("ATLAS_GREP_DEBUG") else None, True)
         return EXIT_ERROR
-    unknown = [a for a in areas if a not in setup.areas]
-    if unknown:
-        print(f"atlas-grep: unknown area {', '.join(unknown)}; known: {', '.join(setup.areas)}", file=sys.stderr)
+    problem = _unknown_areas(flags.areas, setup)
+    if problem:
+        print(f"atlas-grep: {problem}", file=sys.stderr)
         return EXIT_ERROR
-    opts.areas, opts.include_vendor, opts.nodes = areas, include_vendor, nodes
+    opts.areas, opts.include_vendor, opts.nodes = flags.areas, flags.include_vendor, flags.nodes
     try:
         return run(opts, root, setup)
     except Delegate as exc:

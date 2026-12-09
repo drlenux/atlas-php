@@ -1,8 +1,8 @@
-> Historical verification of the pre-v0.4 implementation. PHP subprocess / Git CLI references below are obsolete. Current native-plugin evidence is recorded in `openspec/changes/add-code-atlas/verification.md` and the native testing reports.
+> Historical verification of the pre-v0.4 implementation. PHP subprocess / Git CLI references below are obsolete. Current native-plugin evidence is recorded in `openspec/changes/archive/2026-12-09-add-code-atlas/verification.md` and the native testing reports.
 
 # Core validation
 
-Architecture and contracts were committed before implementation in `openspec/changes/add-code-atlas/design.md`.
+Architecture and contracts were committed before implementation in `openspec/changes/archive/2026-12-09-add-code-atlas/design.md`.
 
 ## TDD evidence
 

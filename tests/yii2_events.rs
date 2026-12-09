@@ -1,8 +1,80 @@
 //! Yii2 Event::on / $obj->on / off; trigger by EVENT_* or string literal.
 use code_atlas::{
-    analyzer::{AnalysisOptions, SourceFile},
+    analyzer::{AnalysisOptions, FrameworkPlugin, LanguagePlugin, SourceFile},
     domain::GraphSnapshot,
 };
+
+fn spilled_trigger_graph(pay: &str) -> GraphSnapshot {
+    let files = [
+        ("vendor/yiisoft/yii2/base/Component.php", YII),
+        ("common/components/PayPlace.php", pay),
+        ("common/events/HandlePayPlace.php", HANDLE),
+    ]
+    .map(|(path, source)| SourceFile {
+        path: path.into(),
+        source: source.into(),
+    });
+    let options = AnalysisOptions::default();
+    let mut graph = code_atlas::plugins::php::PhpLanguagePlugin
+        .analyze(&files, &options)
+        .unwrap();
+    let mut spill = code_atlas::graph_spill::GraphSpill::create().unwrap();
+    let mut kept_nodes = Vec::new();
+    let mut spilled_ids = std::collections::BTreeSet::new();
+    for node in graph.nodes.drain(..) {
+        if node.kind.ends_with("_site") {
+            spilled_ids.insert(node.id.clone());
+            spill.append_nodes([node]).unwrap();
+        } else {
+            kept_nodes.push(node);
+        }
+    }
+    graph.nodes = kept_nodes;
+    let mut kept_edges = Vec::new();
+    for edge in graph.edges.drain(..) {
+        if spilled_ids.contains(&edge.from)
+            || edge.to.as_ref().is_some_and(|to| spilled_ids.contains(to))
+        {
+            spill.append_edges([edge]).unwrap();
+        } else {
+            kept_edges.push(edge);
+        }
+    }
+    graph.edges = kept_edges;
+    let dir = spill.finish().unwrap();
+    graph.spill_dir = Some(dir.clone());
+    code_atlas::plugins::yii2::Yii2Plugin
+        .enrich(&files, &mut graph, &options)
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    graph.spill_dir = None;
+    graph
+}
+
+fn assert_spilled_handler(graph: GraphSnapshot) {
+    assert!(
+        graph.edges.iter().any(|edge| edge.kind == "calls"
+            && edge.to.as_deref()
+                == Some("method:common\\events\\HandlePayPlace::onSuccessDeposit")
+            && edge.from.contains("triggerAfterSuccessDeposit")
+            && edge.metadata["framework_evidence"] == "event_trigger"),
+        "spilled trigger must reach registered handler"
+    );
+}
+
+#[test]
+fn spilled_instance_trigger_keeps_handler_calls() {
+    assert_spilled_handler(spilled_trigger_graph(PAY));
+}
+
+#[test]
+fn spilled_static_trigger_keeps_enclosing_class() {
+    let pay = PAY.replace(
+        "$this->trigger(self::EVENT_AFTER_SUCCESS_DEPOSIT, null)",
+        "\\yii\\base\\Event::trigger(static::class, self::EVENT_AFTER_SUCCESS_DEPOSIT, null)",
+    );
+    assert_spilled_handler(spilled_trigger_graph(&pay));
+}
 
 const YII: &str = r#"<?php
 namespace yii\base;

@@ -6,7 +6,7 @@
 use crate::domain::{Edge, Node};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -106,6 +106,21 @@ pub fn append_snapshot(dir: &Path, nodes: &[Node], edges: &[Edge]) -> Result<(),
     spill.append_nodes(nodes.iter().cloned())?;
     spill.append_edges(edges.iter().cloned())?;
     spill.flush()?;
+    Ok(())
+}
+
+/// Read spilled effects without materializing the occurrence graph in memory.
+pub fn visit_edges(
+    dir: &Path,
+    mut visit: impl FnMut(Edge) -> Result<(), String>,
+) -> Result<(), String> {
+    let file = File::open(dir.join("edges.jsonl")).map_err(|e| e.to_string())?;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if !line.is_empty() {
+            visit(serde_json::from_str(&line).map_err(|e| e.to_string())?)?;
+        }
+    }
     Ok(())
 }
 

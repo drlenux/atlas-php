@@ -2,14 +2,14 @@
 
 Уточнение владельца: Atlas собирается один раз, публикуется в registry через docker push и подключается в чужой проект только описанием сервиса Compose. Получателю не нужны checkout Atlas, Cargo, Dockerfile или локальная сборка.
 
-## Границы до реализации
+## Согласованные границы поставки
 
-- Dockerfile — рецепт образа приложения: Atlas со встроенными плагинами, веб-ресурсы и миграции. PostgreSQL — отдельный Compose-сервис на официальном образе. Healthcheck app входит в образ.
+- Dockerfile — рецепт образа приложения: Atlas со встроенными плагинами, веб-ресурсы и миграции. PostgreSQL/pgvector — отдельный Compose-сервис `atlas-db`; владелец подтвердил эту архитектуру 2026-12-09. Healthcheck app входит в образ.
 - Основной docker-compose.yml использует только image из ATLAS_IMAGE. Рецепт локальной сборки вынесен в отдельный docker-compose.build.yml и не требуется получателю.
-- examples/compose.atlas.yml — самостоятельный фрагмент сервиса и named volume для добавления в чужой Compose без extends/include и ссылок на файлы Atlas.
-- Переменные хоста для встроенной БД имеют префикс ATLAS_POSTGRES_: чужой POSTGRES_PASSWORD/POSTGRES_DB не должны случайно настраивать Atlas. Внутри контейнера POSTGRES_* и PG* получают согласованные значения. Токены передаются ENV при запуске, не при сборке.
+- examples/compose.atlas.yml — самостоятельный фрагмент двух сервисов и named volume для добавления в чужой Compose без extends/include и ссылок на файлы Atlas.
+- Переменные хоста для отдельного сервиса БД имеют префикс ATLAS_POSTGRES_: чужой POSTGRES_PASSWORD/POSTGRES_DB не должны случайно настраивать Atlas. Сервис БД получает POSTGRES_*, приложение — согласованные PG*. Токены передаются ENV при запуске, не при сборке.
 - Исходный проект примонтирован read-only; БД хранится в отдельном Compose-scoped named volume. Нет container_name, глобального имени volume или зависимости от сервисов приложения. У каждого проекта свой индекс.
-- Публикация имеет два документированных пути: docker build + docker push для выбранной платформы и Buildx --platform linux/amd64,linux/arm64 --push для общего тега. Владелец указал Docker Hub drlenux/memory-tools; default tag 0.1.0 соответствует Cargo.toml. ATLAS_IMAGE может переопределить его. Выбор адреса не означает, что публикация выполнена.
+- Публикация имеет два документированных пути: docker build + docker push для выбранной платформы и Buildx --platform linux/amd64,linux/arm64 --push для общего тега. Владелец указал Docker Hub drlenux/memory-tools; тег поставки задаётся Compose и ATLAS_IMAGE независимо от Cargo.toml. ATLAS_IMAGE может переопределить его. Выбор адреса не означает, что публикация выполнена.
 - Обновление — смена image tag/digest, pull и up только сервиса atlas. Данные сохраняются в named volume; major PostgreSQL upgrade не считается обычным обновлением тега.
 
 ## Проверка
@@ -18,4 +18,4 @@
 
 ## Исправление после запуска получателем
 
-Пользователь предоставил restart-loop с `ATLAS_PROJECT_ROOT is required` после успешного запуска PostgreSQL. Минимальный Compose зависел от defaults конкретного image; фактический image/ENV контейнера агентом не проверен. Контракт установки уточняется: consumer Compose явно передаёт ATLAS_PROJECT_ROOT=/project, ATLAS_BIND=0.0.0.0:8080 и ATLAS_DATABASE_URL для локальной БД. Образ может дублировать эти defaults, но отсутствие defaults в уже собранном образе не должно ломать пример. Config сохраняет строгую проверку обязательных параметров. Исправление применяется пересозданием сервиса с прежним volume без пересборки образа.
+Пользователь предоставил restart-loop с `ATLAS_PROJECT_ROOT is required` после успешного запуска PostgreSQL. Минимальный Compose зависел от defaults конкретного image; фактический image/ENV контейнера агентом не проверен. Контракт установки уточняется: consumer Compose явно передаёт ATLAS_PROJECT_ROOT=/project, ATLAS_BIND=0.0.0.0:8080 и `ATLAS_DATABASE_URL=host=atlas-db connect_timeout=5` для отдельного сервиса БД. Образ может дублировать эти defaults, но отсутствие defaults в уже собранном образе не должно ломать пример. Config сохраняет строгую проверку обязательных параметров. Исправление применяется пересозданием сервиса с прежним volume без пересборки образа.

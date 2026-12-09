@@ -63,11 +63,11 @@ docker compose up -d --no-build --force-recreate atlas
 docker compose logs -f --tail=50 atlas
 ```
 
-При разборе PHP и сборе Git-истории логи показывают `workers=занятые/предел`, а веб-панель — число занятых потоков. Общие графовые проходы и транзакция публикации остаются последовательными. Один PID Atlas теперь может выполнять несколько независимых задач одновременно.
+При разборе PHP логи показывают `workers=занятые/предел`, а веб-панель — число занятых потоков. Общие графовые проходы и транзакция публикации остаются последовательными. История Git не собирается.
 
 `ATLAS_INDEX_WORKERS=0` выбирает число потоков по округлённому вверх CPU limit в пределах 1..32; явное значение 1 возвращает последовательный режим. Если оставить `ATLAS_CPU_LIMIT=1`, увеличение workers не увеличит доступную CPU quota. `ATLAS_MEMORY_LIMIT_MB` ограничивает весь контейнер вместе с PostgreSQL: общий Git cache не дублируется на каждый поток, но временные буферы могут увеличить расход памяти. Многопоточность не подтверждает устранение прежнего SIGKILL.
 
-Для крупных Yii-проектов (порядок Slotor) при `ATLAS_CPU_LIMIT=1` полный проход занимает порядка 10 минут: поднимите `index.analysis_timeout_secs` (по умолчанию 900) и при OOM/SIGKILL увеличьте `ATLAS_MEMORY_LIMIT_MB` (лимит общий с PostgreSQL). Entrypoint режет `shared_buffers`/`work_mem` Postgres от этого лимита (~1/16 и ~1/64), чтобы анализ не конкурировал с дефолтными буферами PG. Пик RSS снижен: flow батчами, corpus дропается до `php_finalize`, origins не встраивает returns/snippets; full publish (≥256 путей) не грузит весь previous graph — SQL `clear_analyzer_facts` для `trust≤1`, в RAM только protected; `put_nodes`/`put_edges` стримятся чанками по 2000; после analyze и commit — `malloc_trim`. На 2 GiB: без `snippet` в returns, `pgsql` до `php`, spill snapshot на диск перед publish, lean SQL-clear. Лимит поднимать нельзя — пик анализа всё ещё главный риск на очень больших графах.
+Для крупных Yii-проектов время и память зависят от корпуса и состояния БД. Настройте `index.analysis_timeout_secs` в setup.yaml и отдельные лимиты app (`ATLAS_MEMORY_LIMIT_MB`) и БД (`ATLAS_DB_MEMORY_LIMIT_MB`). Буферы PostgreSQL задаёт Compose у `atlas-db`; app-контейнер не запускает и не настраивает PostgreSQL. Замеры на Slotor и условия проверки приведены в [отчёте](spec-review-2026-12-09.md).
 
 После установки нового образа изменение CPU/workers требует только пересоздания сервиса; прежний volume базы сохраняется. Локальные замеры и границы проверки: [testing-parallel-indexing](testing-parallel-indexing.md).
 
@@ -110,7 +110,7 @@ docker compose logs -f atlas
 
 Исходный проект монтируется в `/project` read-only; по умолчанию это `.` относительно Compose проекта. `ATLAS_HOST_PROJECT_ROOT` позволяет выбрать другой каталог. `create_host_path: false` не позволяет опечатке превратиться в автоматически созданную пустую папку. При нескольких `-f` относительные пути относятся к первому Compose-файлу; это [правило Compose](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/).
 
-Файлы должны быть доступны на чтение и обход пользователю `postgres` внутри контейнера. Если `.git` linked worktree ссылается на metadata вне примонтированного каталога, для Git-истории потребуется также доступ к этим путям или обычный clone. При недоступной истории Atlas выдаёт диагностику.
+Файлы должны быть доступны на чтение и обход пользователю app-контейнера. Каталог `.git` не используется для сбора истории.
 
 ## Независимость от приложения
 
@@ -168,7 +168,7 @@ docker compose up -d --no-build --force-recreate atlas
 ```yaml
 ATLAS_PROJECT_ROOT: /project
 ATLAS_BIND: 0.0.0.0:8080
-ATLAS_DATABASE_URL: "host=127.0.0.1 connect_timeout=5"
+ATLAS_DATABASE_URL: "host=atlas-db connect_timeout=5"
 ```
 
 Остальные переменные и mount исходников в `/project` оставьте из примера. Минимальный Compose теперь явно передаёт эти значения, чтобы не зависеть от ENV defaults собранного образа. Примените настройки в каталоге проекта:
@@ -184,4 +184,4 @@ docker compose logs --tail=50 -f atlas
 
 `python3 tests/compose_distribution.py` проверяет Compose в отдельном чужом каталоге без Dockerfile/исходников Atlas, совместно с посторонней БД и конфликтующими POSTGRES_* переменными. Проверяются image-only установка, самостоятельность примера, явная передача обязательных ENV приложения, credentials, путь mount, volume, origins при другом порте, образ по умолчанию/переопределение и обязательность отдельного пароля и сборка без runtime-секретов.
 
-Фактические build, registry push/pull и запуск образа здесь не выполнены: Docker API socket возвращает permission denied. Репозиторий drlenux/memory-tools указан владельцем; тег 0.1.0 выбран по текущей версии приложения. Статическая проверка конфигурации не означает, что образ опубликован или что обе архитектуры прошли запуск.
+Проверка 2026-12-09 подтвердила Linux build/run, отдельные app/DB сервисы, PostgreSQL, браузер и lifecycle на Slotor; владелец подтвердил эту архитектуру. Существующий публичный образ 0.4.5 проверен через registry. Новый тестовый образ не публиковался; multi-platform push и запуск обеих архитектур этим прогоном не подтверждены. Подробности — [отчёт](spec-review-2026-12-09.md).

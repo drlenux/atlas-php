@@ -8,7 +8,7 @@ This workspace contains a Rust Code Atlas service, native Rust PHP and Yii2 plug
 - `openspec/config.yaml`: project configuration using the `spec-driven` schema; add confirmed project context here.
 - `openspec/specs/`: accepted capability specifications, organized as `<capability>/spec.md`.
 - `openspec/changes/<change-name>/`: proposals, specification deltas, designs, and task lists for active changes.
-- `openspec/changes/add-code-atlas/`: requirements, `design.md`, `tasks.md`, source coverage in `traceability.md`, and current test evidence in `verification.md`. `open-questions.md` preserves original questions and points to implementation decisions.
+- `openspec/changes/archive/2026-12-09-add-code-atlas/`: requirements, `design.md`, `tasks.md`, source coverage in `traceability.md`, and current test evidence in `verification.md`. `open-questions.md` preserves original questions and points to implementation decisions.
 - `openspec/changes/archive/`: completed changes retained for reference.
 - `.agents/skills/`: generated Codex workflow skills after successful tool initialization.
 - `src/`: Rust domain, Service Layer, PostgreSQL, HTTP/MCP, ENV, watcher/indexer.

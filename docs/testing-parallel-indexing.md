@@ -1,6 +1,6 @@
 # Ограниченный параллелизм индексации: проверка 2026-11-04
 
-Контракт INDEX-06 и границы компонентов записаны до production-кода в [design.md](../openspec/changes/add-code-atlas/design.md). Один процесс Atlas теперь использует ограниченные scoped threads для независимого разбора PHP и сбора Git-истории. Последовательный режим остаётся доступен через `ATLAS_INDEX_WORKERS=1`.
+Контракт INDEX-06 и границы компонентов записаны до production-кода в [design.md](../openspec/changes/archive/2026-12-09-add-code-atlas/design.md). Один процесс Atlas теперь использует ограниченные scoped threads для независимого разбора PHP и сбора Git-истории. Последовательный режим остаётся доступен через `ATLAS_INDEX_WORKERS=1`.
 
 ## Наблюдаемая последовательность TDD
 

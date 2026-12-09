@@ -245,9 +245,9 @@ python3 tests/compose_distribution.py
 openspec validate --all --strict --no-interactive
 ```
 
-Проверка этой рабочей копии 10 ноября 2026 года: обычный Rust-набор прошёл, 19 веб-тестов прошли, форматирование и Clippy прошли, 7 Compose-контрактов прошли, каталог `plugins` успешно выведен. Rust-набор включает native runtime с анализом без PHP/Composer. Реальные PostgreSQL-тесты помечены ignored и этим запуском не проверены.
+Проверка 9 декабря 2026 года: 447 обычных Rust-тестов, отдельно 11 PostgreSQL-тестов на одноразовой БД и один large-graph тест; 23 веб-теста, 16 Python-тестов wrapper/ast-grep и 7 Compose-контрактов прошли. Форматирование и Clippy чистые. На Slotor совпали все 42 локальных сравнения wrapper с системным grep. Собран Linux-образ, проверены индексация Slotor, MCP, браузер, WebSocket, reset и штатная остановка.
 
-Строгая OpenSpec-валидация: 21 изменение прошло, 2 не прошли — `batch-foreach-and-closures` и `yii2-events` не содержат spec delta. Это состояние спецификационных артефактов; тесты одноимённых возможностей выполнялись в Rust-наборе. Запуск контейнера, сборка/публикация образа и живая проверка браузера в этом проходе не выполнялись.
+Завершённые изменения архивированы с обновлением `openspec/specs`. Все 25 изменений, включая `add-code-atlas`, завершены и архивированы. Владелец подтвердил архитектуру двух сервисов app + PostgreSQL; она закреплена в RUNTIME-01/RUNTIME-06. Новый образ не публиковался. Полные свидетельства и границы — [проверка 2026-12-09](docs/spec-review-2026-12-09.md).
 
 Реальную PostgreSQL-интеграцию запускайте отдельно на одноразовой БД:
 
@@ -276,4 +276,4 @@ PHP-парсер структурный и ограниченный; это не
 | `openspec/changes/` | Дизайн, предлагаемые изменения, сценарии, задачи и свидетельства проверок. |
 | `code-atlas-specification.md` | Исходное ТЗ; текущую реализацию нужно читать с учётом последующих решений. |
 
-Дополнительно: [контракты плагинов](docs/plugins.md), [архитектура исходного изменения](openspec/changes/add-code-atlas/design.md), [сопоставление с ТЗ](openspec/changes/add-code-atlas/traceability.md), [отчёты проверок](openspec/changes/add-code-atlas/verification.md), [методика агентского benchmark](docs/benchmark-agent.md). Отчёты относятся к указанным в них версиям и условиям запуска.
+Дополнительно: [контракты плагинов](docs/plugins.md), [архитектура исходного изменения](openspec/changes/archive/2026-12-09-add-code-atlas/design.md), [сопоставление с ТЗ](openspec/changes/archive/2026-12-09-add-code-atlas/traceability.md), [отчёты проверок](openspec/changes/archive/2026-12-09-add-code-atlas/verification.md), [методика агентского benchmark](docs/benchmark-agent.md). Отчёты относятся к указанным в них версиям и условиям запуска.

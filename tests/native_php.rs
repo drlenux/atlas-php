@@ -117,7 +117,7 @@ class Service {
         .iter()
         .filter(|n| n.kind == "call_site" && n.metadata["commented"] == true)
         .collect();
-    assert_eq!(commented.len(), 1);
+    assert_eq!(commented.len(), 1, "{commented:#?}");
     assert!(commented[0].metadata["expression"]
         .as_str()
         .unwrap()
@@ -572,11 +572,10 @@ fn incomplete_or_unsupported_files_do_not_publish_partial_declarations() {
         assert!(g.nodes.is_empty(), "{source}");
         assert!(g.diagnostics.iter().any(|d| d.code == "parse_error"));
     }
-    // Body defects and alternative control-flow: keep declarations, limit that method.
+    // Body defects: keep declarations, limit that method.
     for source in [
         "<?php class Good {} function f(){$value = ;}",
         "<?php class Good {} function f(){return 1 + ;}",
-        "<?php class Good { function ok(){} function f($x){if($x): return 1; endif;} }",
     ] {
         let g = analyze(source);
         assert!(
@@ -584,10 +583,13 @@ fn incomplete_or_unsupported_files_do_not_publish_partial_declarations() {
             "class must remain for {source}: {:?}",
             g.diagnostics
         );
-        assert!(g
-            .diagnostics
-            .iter()
-            .any(|d| { d.code == "analysis_limitation" || d.code == "parse_error" }));
+        assert!(
+            g.diagnostics
+                .iter()
+                .any(|d| { d.code == "analysis_limitation" || d.code == "parse_error" }),
+            "{source}: {:?}",
+            g.diagnostics
+        );
     }
 }
 

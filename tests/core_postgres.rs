@@ -220,7 +220,12 @@ fn postgres_search_filters_kinds_and_walks_keyset_cursor() {
         first.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
         [format!("{prefix}-0"), format!("{prefix}-2")]
     );
-    search.after = Some(first[1].id.clone());
+    // Public pagination returns a ranked cursor; a bare node id is not that cursor.
+    let mut service = AtlasService::new(Box::new(connection()));
+    let page = service.search_page(&search, Detail::Full).unwrap();
+    assert_eq!(page.nodes, first);
+    search.after = page.next_cursor;
+    assert!(search.after.is_some());
     let second = r.search_nodes(&search).unwrap();
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].id, format!("{prefix}-4"));

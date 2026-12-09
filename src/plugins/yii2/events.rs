@@ -138,10 +138,25 @@ pub(super) fn enrich_events(
         }
     }
 
-    let trigger_sites: Vec<(String, String, BTreeSet<String>, String, usize)> = graph
+    let is_trigger =
+        |edge: &Edge| edge.kind == "calls" && edge.metadata["member_name"] == "trigger";
+    let mut trigger_edges: Vec<Edge> = graph
         .edges
         .iter()
-        .filter(|e| e.kind == "calls" && e.metadata["member_name"] == "trigger")
+        .filter(|edge| is_trigger(edge))
+        .cloned()
+        .collect();
+    if let Some(dir) = &graph.spill_dir {
+        crate::graph_spill::visit_edges(dir, |edge| {
+            options.check(0)?;
+            if is_trigger(&edge) {
+                trigger_edges.push(edge);
+            }
+            Ok(())
+        })?;
+    }
+    let trigger_sites: Vec<(String, String, BTreeSet<String>, String, usize)> = trigger_edges
+        .iter()
         .filter_map(|e| {
             let expr = e.metadata["expression"].as_str()?;
             let receiver = e.metadata["receiver_class"].as_str().unwrap_or("");
@@ -150,7 +165,8 @@ pub(super) fn enrich_events(
                 return None;
             }
             let owner = resolve_trigger_owner(receiver, expr, graph)
-                .or_else(|| enclosing_class(graph, &e.from))?;
+                .or_else(|| enclosing_class(graph, &e.from))
+                .or_else(|| enclosing_method_class(graph, &e.span))?;
             keys = expand_keys(&keys, &owner, &const_values);
             Some((
                 e.from.clone(),
@@ -422,6 +438,25 @@ fn enclosing_class(graph: &GraphSnapshot, site_id: &str) -> Option<String> {
             .map(|(c, _)| c.to_owned());
     }
     None
+}
+
+/// Declarations remain in memory when occurrence membership edges are spilled.
+fn enclosing_method_class(graph: &GraphSnapshot, span: &SourceSpan) -> Option<String> {
+    graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.kind == "method"
+                && node.span.path == span.path
+                && node.span.start_line <= span.start_line
+                && node.span.end_line >= span.end_line
+        })
+        .min_by_key(|node| node.span.end_line.saturating_sub(node.span.start_line))
+        .and_then(|node| {
+            node.qualified_name
+                .rsplit_once("::")
+                .map(|(owner, _)| owner.to_owned())
+        })
 }
 
 fn event_keys_from_expr(expr: &str) -> BTreeSet<String> {

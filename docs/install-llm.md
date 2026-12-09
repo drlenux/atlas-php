@@ -45,6 +45,13 @@
 17. **Markdown.** Включать эмбеддинги всех `*.md`, включая `vendor`? По умолчанию нет (`ollama.enabled: false`). Да включай только после явного согласия: это отдельный сервис и скачивание модели.
 18. **Клиент MCP.** Claude Code, Codex, Cursor или несколько. Транспорт по умолчанию HTTP. stdio выбирай, только если пользователь просит процесс без порта.
 19. **Подсказки агенту.** Копировать хук и skill (`examples/install-agent-hints.sh`) только после явного «да». Скрипт пишет `.claude/settings.json` и `.cursor/hooks.json`, если этих файлов ещё нет.
+20. **Поиск по синтаксису** (только при «да» в пункте 19). Рядом с `.atlas/atlas-grep.py` скрипт кладёт `.atlas/grep.local` — symlink на бэкенд. Предложи выбор:
+    - `grep` (по умолчанию): ссылка на системный `grep`, ничего не ставится. Резервный grep для `atlas-grep.py` берётся из этой ссылки.
+    - `ast-grep`: установить ast-grep и искать PHP по форме кода, а не по строке: `.atlas/atlas-grep.py --ast '$M->save(false)' -n .` (многострочные вызовы, без комментариев и строк) или `--rule rule.yml`. Обычный текстовый поиск остаётся на системном `grep`.
+
+    Ставь ast-grep только после явного «да»: `brew install ast-grep` (macOS) или `cargo install ast-grep --locked`. Проверь `ast-grep --version`: вывод начинается с `ast-grep`. На Linux `/usr/bin/sg` — другая программа (shadow-utils), по имени `sg` не проверяй.
+
+    Команда: `examples/install-agent-hints.sh --search=grep <корень PHP>` или `--search=ast-grep`. Без `--search` повторный запуск сохраняет существующую ссылку. Если ast-grep не найден, скрипт останавливается до копирования файлов.
 
 ## `.env`
 
@@ -246,5 +253,6 @@ docker compose up -d --no-build --force-recreate atlas
 - URL веба и URL MCP с фактическим портом.
 - В браузер вводится reviewer-токен, в MCP уходит agent-токен. Сами значения не цитируй.
 - `.env` в git не входит.
+- Если ставились подсказки: куда ведёт `.atlas/grep.local` (`grep` или `ast-grep`) и, для ast-grep, пример `.atlas/atlas-grep.py --ast '$M->save(false)' -n .`.
 - Первый граф появляется после публикации, не в момент `up`.
 - Смена `setup.yaml` или `.env` требует `docker compose up -d --no-build --force-recreate atlas`.

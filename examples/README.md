@@ -13,7 +13,8 @@
 ## Одной командой (slotor)
 
 ```bash
-examples/install-agent-hints.sh /path/to/slotor
+examples/install-agent-hints.sh /path/to/slotor                     # grep.local -> системный grep
+examples/install-agent-hints.sh --search=ast-grep /path/to/slotor   # grep.local -> ast-grep
 ```
 
 Скрипт копирует хук и skill, создаёт `.claude/settings.json` и `.cursor/hooks.json`
@@ -38,6 +39,26 @@ examples/install-agent-hints.sh /path/to/slotor
 5. `cp -R examples/skills/atlas-navigation <slotor>/.claude/skills/`
 
 `.atlas/` уже исключён из индексации и grep, поэтому хук и `atlas-grep.py` не попадут в граф.
+
+## grep.local и структурный поиск (`--ast`, `--rule`)
+
+`.atlas/grep.local` — symlink, который создаёт `install-agent-hints.sh`: на системный `grep`
+(по умолчанию) или на ast-grep (`--search=ast-grep`). Если ссылка ведёт на grep, `atlas-grep.py`
+отдаёт ей неподдерживаемые вызовы; если на ast-grep — резервным остаётся системный `grep`.
+
+С ast-grep доступен поиск PHP по форме кода в той же области `setup.yaml` (watch, exclude,
+`--area`, `--include-vendor`, `--include/--exclude`), `-r` подразумевается:
+
+```bash
+.atlas/atlas-grep.py --ast '$M->save(false)' -n .            # и многострочные вызовы
+.atlas/atlas-grep.py --ast 'Yii::$app->db->createCommand($$$A)' -l --area=admin
+.atlas/atlas-grep.py --rule rules/save-in-loop.yml -n -C2 .   # YAML-правило ast-grep
+```
+
+Поддерживаются `-n -H -h -l -c -q -A/-B/-C --color`; `-c` считает совпадения, а не строки.
+`-i -w -x -o -m -v -E/-F/-P` и `--nodes` — ошибка с кодом 2: grep шаблон ast-grep не поймёт,
+поэтому делегирования нет. Без ast-grep в `grep.local` `--ast` тоже завершается с кодом 2.
+Проверка: `ATLAS_TEST_AST_GREP=$(command -v ast-grep) python3 examples/atlas-grep_ast_test.py`.
 
 ## atlas-grep.py: где ещё отличается от grep
 

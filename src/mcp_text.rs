@@ -1,7 +1,7 @@
 //! Presenter: grep-style text for MCP tool results (the web API keeps JSON).
 //!
 //! Every function is pure: domain structs in, text out. Format reference:
-//! `openspec/changes/text-mcp-and-grep-supplement/design.md`.
+//! `openspec/changes/archive/2026-12-09-text-mcp-and-grep-supplement/design.md`.
 use crate::domain::{
     CallerNode, CallerTree, Correction, Edge, Freshness, GraphContext, Node, Outline, SearchPage,
 };
