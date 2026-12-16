@@ -107,7 +107,8 @@ pub fn lex(source: &str, options: &AnalysisOptions) -> Result<(Vec<Token>, Vec<C
             let first_line = line;
             at += if source[at..].starts_with("//") { 2 } else { 1 };
             let text_start = at;
-            while at < bytes.len() && bytes[at] != b'\n' {
+            // PHP ends a line comment at the newline or before `?>`, whichever comes first.
+            while at < bytes.len() && bytes[at] != b'\n' && !bytes[at..].starts_with(b"?>") {
                 at += 1;
             }
             comments.push(Comment {

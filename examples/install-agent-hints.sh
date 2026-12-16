@@ -26,13 +26,24 @@ done
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -d "$project" ]] || { echo "not a directory: $project" >&2; exit 1; }
 
+# atlas-grep.py itself or a wrapper around it: as grep.local it would call itself.
+is_atlas_grep() { # <file>
+  [[ -n "$(LC_ALL=C sed -n '/atlas-grep/p' "$1" 2>/dev/null)" ]]
+}
+
 # Prints the binary for .atlas/grep.local. ast-grep is checked by version: on Linux
 # /usr/bin/sg is shadow-utils, not ast-grep.
 backend_binary() {
   local candidate
   if [[ "$1" == grep ]]; then
-    command -v grep
-    return
+    while IFS= read -r candidate; do
+      if ! is_atlas_grep "$candidate"; then
+        echo "$candidate"
+        return
+      fi
+    done < <(type -aP grep)
+    echo "system grep not found on PATH" >&2
+    return 1
   fi
   for candidate in ast-grep sg; do
     candidate="$(command -v "$candidate" || true)"
@@ -46,7 +57,7 @@ backend_binary() {
 }
 
 link="$project/.atlas/grep.local"
-if [[ -z "$search" && ( -e "$link" || -L "$link" ) ]]; then
+if [[ -z "$search" && ( -e "$link" || -L "$link" ) ]] && ! is_atlas_grep "$link"; then
   target=""
 else
   target="$(backend_binary "${search:-grep}")"

@@ -381,6 +381,7 @@ fn binary_or_ternary(
         if i > start
             && i + 1 < end
             && prec < usize::MAX
+            && !is_operand_sign(u, i, end)
             && (prec < best || (prec == best && choose(operator, i, right_assoc)))
         {
             operator = Some(i);
@@ -408,6 +409,19 @@ fn binary_or_ternary(
         Kind::Binary(text, left, right)
     };
     Ok(Some(Expr { start, end, kind }))
+}
+
+/// `-`, `+` or `&` with no finished operand before it: `$a * -1`, `!-$a`, `$a * (int) -$b`.
+fn is_operand_sign(u: &Unit, i: usize, end: usize) -> bool {
+    let previous = i - 1;
+    let after_cast = || {
+        u.is(previous, ")")
+            && u.pairs[previous].is_some_and(|open| cast_close(u, open, end).is_some())
+    };
+    ["-", "+", "&"].iter().any(|sign| u.is(i, sign))
+        && (trailing_operator(u, previous)
+            || ["!", "~", "@"].iter().any(|prefix| u.is(previous, prefix))
+            || after_cast())
 }
 
 fn choose(current: Option<usize>, candidate: usize, right_assoc: bool) -> bool {

@@ -283,6 +283,12 @@ pub struct Property {
     /// Docblock line for magic properties.
     pub doc_line: Option<usize>,
 }
+impl Function {
+    /// The `{file:…}` pseudo-function: its body starts at token 0, before any `{`.
+    pub fn is_file_scope(&self) -> bool {
+        matches!(self.body, Some((0, _)))
+    }
+}
 #[derive(Default)]
 pub struct Declarations {
     pub classes: BTreeMap<String, Class>,
@@ -1022,6 +1028,34 @@ impl Parser<'_> {
             self.items(a, b, names.clone(), class, Some(id), true, depth + 1)?;
         }
         Ok(next)
+    }
+}
+
+impl Declarations {
+    /// First token (attributes and modifiers included) → token after it, for every function and class-like
+    /// declaration of the file. The file scope is not a declaration.
+    pub fn spans(&self, unit: &Unit) -> Vec<(usize, usize)> {
+        let first_token = |mut start: usize| {
+            while let Some(previous) = start.checked_sub(1) {
+                let attribute = unit.pairs[previous].filter(|open| unit.is(*open, "#["));
+                let modifier = ["final", "abstract", "readonly"]
+                    .iter()
+                    .any(|m| unit.is(previous, m));
+                start = match attribute {
+                    Some(open) => open,
+                    None if modifier => previous,
+                    None => break,
+                };
+            }
+            start
+        };
+        let classes = self.classes.values().map(|c| (first_token(c.start), c.end));
+        let functions = self
+            .functions
+            .values()
+            .filter(|f| !f.magic && !f.is_file_scope())
+            .map(|f| (first_token(f.start), f.end));
+        classes.chain(functions).collect()
     }
 }
 

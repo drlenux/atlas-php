@@ -213,6 +213,8 @@ impl AtlasLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // One record, one line: source fragments and bodies may hold line breaks.
+        let message = message.replace('\r', "\\r").replace('\n', "\\n");
         let text = format!("{ts} {kind} {message}\n");
         if let Ok(mut file) = inner.file.lock() {
             let _ = file.write_all(text.as_bytes());
@@ -280,6 +282,25 @@ mod tests {
                 responses: true,
             },
         )
+    }
+
+    #[test]
+    fn multiline_message_is_one_record() {
+        let (root, cfg) = temp_log("multiline");
+        let log = AtlasLog::open(&root, &cfg).unwrap();
+        log.parse_error(&Diagnostic {
+            path: "a.php".into(),
+            line: 3,
+            code: "parse_error".into(),
+            message: "unexpected\r\n1 request fake".into(),
+        });
+        let text = std::fs::read_to_string(log.path().unwrap()).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.contains(r"a.php:3: unexpected\r\n1 request fake"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

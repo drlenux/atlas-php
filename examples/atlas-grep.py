@@ -34,8 +34,9 @@ Atlas-only options:
     Supported: -n -H -h -l -c -q -A/-B/-C --include/--exclude/--exclude-dir --color --area
     --include-vendor; -c counts matches. Other options are an error (exit 2), never grep.
 
-Backend: the fallback grep is .atlas/grep.local (a symlink made by install-agent-hints.sh) when
-it is not ast-grep; otherwise the system grep from PATH.
+Backend: the fallback grep is the target of .atlas/grep.local (a symlink made by
+install-agent-hints.sh) when it is neither ast-grep nor this script; otherwise the system grep
+from PATH.
 
 ENV: ATLAS_AGENT_TOKEN / ATLAS_HOST_PORT / ATLAS_URL for `--nodes` or ATLAS_GREP_REMOTE;
      unset ones are read from <root>/.atlas/.env.
@@ -47,7 +48,6 @@ import functools
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import urllib.error
@@ -64,6 +64,8 @@ ALWAYS_SKIPPED = {".git", ".idea", ".vscode", "node_modules", ".atlas"}
 ATLAS_ONLY_FLAGS = {"--nodes", "--include-vendor"}
 ATLAS_VALUE_FLAGS = {"--area", "--ast", "--rule"}
 GREP_LOCAL = "grep.local"
+# Set for child processes only: fallback greps already started, so wrappers around this script end.
+TRIED_ENV = "ATLAS_GREP_TRIED"
 AST_BATCH = 1000  # paths per ast-grep call: keeps argv far below ARG_MAX
 
 
@@ -251,6 +253,9 @@ ARG_LONG = {
     "regexp": "e", "file": "f", "max-count": "m", "after-context": "A", "before-context": "B",
     "context": "C", "directories": "d", "include": None, "exclude": None, "exclude-dir": None,
 }
+# Value options only the system grep serves; their value must not be read as an Atlas option.
+GREP_ONLY_ARG_SHORT = {"D"}
+GREP_ONLY_ARG_LONG = {"binary-files", "devices", "exclude-from", "label"}
 
 
 @dataclass
@@ -275,6 +280,18 @@ def _set_value_flag(flags: AtlasFlags, name: str, value: str) -> None:
         flags.rule = value
 
 
+def _value_follows(token: str) -> bool:
+    """The grep option `token` takes the next argument as its value: `-e`, `-rne`, `--regexp`."""
+    if token.startswith("--"):
+        return token[2:] in ARG_LONG or token[2:] in GREP_ONLY_ARG_LONG
+    if not token.startswith("-"):
+        return False
+    for position, ch in enumerate(token[1:], 2):
+        if ch in ARG_SHORT or ch in GREP_ONLY_ARG_SHORT:
+            return position == len(token)
+    return False
+
+
 def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], AtlasFlags]:
     """Remove Atlas-only options (anywhere before `--`). Returns grep argv and the options."""
     grep_argv: List[str] = []
@@ -287,6 +304,10 @@ def _split_atlas_flags(argv: Sequence[str]) -> Tuple[List[str], AtlasFlags]:
         if token == "--":
             grep_argv.extend(items[i - 1:])
             break
+        if _value_follows(token):
+            grep_argv.extend(items[i - 1:i + 1])
+            i += 1
+            continue
         name, has_value, value = token.partition("=")
         if name in ATLAS_VALUE_FLAGS and not has_value and i < len(items):
             value, has_value = items[i], "="
@@ -912,12 +933,35 @@ def _read_lines(path: Path) -> Optional[List[str]]:
 
 
 def _grep_local() -> Optional[Path]:
-    """`.atlas/grep.local`: the backend chosen at install time (symlink to grep or ast-grep)."""
+    """The program `.atlas/grep.local` points to: the backend chosen at install time.
+
+    The link target, not the link: multi-call binaries (BusyBox) pick the command by the name
+    they are started under. One step only, /bin/grep must not become /bin/busybox.
+    """
     root = _project_root()
     if root is None:
         return None
-    path = root / ".atlas" / GREP_LOCAL
+    link = root / ".atlas" / GREP_LOCAL
+    path = link.parent / os.readlink(link) if link.is_symlink() else link
     return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _tried_greps() -> List[str]:
+    return [p for p in os.environ.get(TRIED_ENV, "").split(os.pathsep) if p]
+
+
+def _env_after(path: Path) -> Dict[str, str]:
+    """Environment for starting `path`: a nested atlas-grep must not start it again."""
+    return dict(os.environ, **{TRIED_ENV: os.pathsep.join([*_tried_greps(), os.path.abspath(path)])})
+
+
+def _usable_grep(path: Path) -> bool:
+    return (
+        path.is_file()
+        and os.access(path, os.X_OK)
+        and path.resolve() != Path(__file__).resolve()
+        and os.path.abspath(path) not in _tried_greps()
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -925,38 +969,35 @@ def _is_ast_grep(path: Path) -> bool:
     # By version, not by name: on Linux /usr/bin/sg is shadow-utils, not ast-grep.
     try:
         version = subprocess.run(
-            [str(path), "--version"], capture_output=True, text=True, timeout=10
+            [str(path), "--version"], capture_output=True, text=True, timeout=10, env=_env_after(path)
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return False
     return version.startswith("ast-grep")
 
 
-def _system_grep() -> str:
+def _system_grep() -> Path:
     local = _grep_local()
-    if local is not None and not _is_ast_grep(local):
-        return str(local)
-    me = Path(__file__).resolve()
+    if local is not None and _usable_grep(local) and not _is_ast_grep(local):
+        return local
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = Path(directory or ".") / "grep"
-        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve() != me:
-            return str(candidate)
-    found = shutil.which("grep")
-    if not found:
-        print("atlas-grep: system grep not found", file=sys.stderr)
-        raise SystemExit(EXIT_ERROR)
-    return found
+        if _usable_grep(candidate):
+            return candidate
+    print("atlas-grep: system grep not found", file=sys.stderr)
+    raise SystemExit(EXIT_ERROR)
 
 
 def _run_system_grep(opts: Opts, paths: List[str], show_filename: bool) -> int:
     if not paths:
         return EXIT_NO_MATCH
-    argv = [_system_grep(), *opts.passthrough, "-H" if show_filename else "-h"]
+    grep = _system_grep()
+    argv = [str(grep), *opts.passthrough, "-H" if show_filename else "-h"]
     for pattern in opts.patterns:
         argv += ["-e", pattern]
     argv += ["--", *paths]
     sys.stdout.flush()
-    return subprocess.call(argv)
+    return subprocess.call(argv, env=_env_after(grep))
 
 
 # --------------------------------------------------------------------------- main
@@ -1340,7 +1381,7 @@ def _delegate(grep_argv: List[str], reason: Optional[str], quiet_errors: bool) -
         print(f"atlas-grep: using system grep: {reason}", file=sys.stderr)
     sys.stdout.flush()
     grep = _system_grep()
-    os.execv(grep, [grep, *grep_argv])
+    os.execve(grep, [str(grep), *grep_argv], _env_after(grep))
 
 
 # --------------------------------------------------------------------------- structural search
@@ -1398,26 +1439,53 @@ def _structural_command(tool: Path, flags: AtlasFlags) -> List[str]:
     return [str(tool), "scan", "--rule", str(flags.rule), "--json=stream"]
 
 
+def _unscoped_files(root: Path, operand: Operand, opts: Opts) -> List[str]:
+    """Every regular file of an operand outside the setup.yaml scope, like `grep -r`.
+
+    ast-grep does not walk the directory itself: it would obey .gitignore and skip hidden files.
+    """
+    base = root / operand.rel
+    if operand.is_dir:
+        found = sorted(
+            os.path.relpath(os.path.join(directory, name), base).replace(os.sep, "/")
+            for directory, _, names in os.walk(base)
+            for name in names
+            if os.path.isfile(os.path.join(directory, name))
+        )
+    else:
+        found = [base.name]
+    # `rel` is absolute outside the project: filters then see only the path inside the operand.
+    inside_project = not os.path.isabs(operand.rel)
+    files = []
+    for sub in found:
+        path = f"{operand.rel}/{sub}" if operand.is_dir else operand.rel
+        if _path_selected(path if inside_project else sub, opts):
+            files.append(operand.display(root, path))
+    return files
+
+
 def _structural_paths(opts: Opts, root: Path, setup: Setup) -> List[str]:
-    """Paths for ast-grep: files of the setup.yaml scope, other operands as given."""
-    paths: List[str] = []
+    """Files for ast-grep in operand order, each file once under its first spelling."""
+    paths: Dict[str, str] = {}
     for given in opts.operands or [None]:
         if given == "-":
             raise AstError("stdin is not supported with --ast/--rule")
         operand = classify(given, root, setup, opts)
-        if not operand.atlas:
-            if not os.path.exists(given or "."):
-                raise AstError(f"{given}: No such file or directory")
-            paths.append(given or ".")
-            continue
-        answer = local_files(root, setup, operand, opts)
-        paths.extend(operand.display(root, p) for p in sorted(answer.files + answer.skipped))
-    return paths
+        if operand.atlas:
+            answer = local_files(root, setup, operand, opts)
+            files = [operand.display(root, p) for p in sorted(answer.files + answer.skipped)]
+        elif os.path.exists(given or "."):
+            files = _unscoped_files(root, operand, opts)
+        else:
+            raise AstError(f"{given}: No such file or directory")
+        for path in files:
+            paths.setdefault(os.path.abspath(path), path)
+    return list(paths.values())
 
 
 def _structural_matches(command: List[str], paths: List[str]) -> Tuple[Dict[str, List[Tuple[int, int]]], bool]:
-    """1-based line spans per file, in path order; second value: ast-grep reported an error."""
-    order = {os.path.normpath(p): p for p in paths}
+    """1-based line spans of the files with a match, in the order of `paths`; second value:
+    ast-grep reported an error."""
     spans: Dict[str, List[Tuple[int, int]]] = {}
     failed = False
     for start in range(0, len(paths), AST_BATCH):
@@ -1428,12 +1496,16 @@ def _structural_matches(command: List[str], paths: List[str]) -> Tuple[Dict[str,
         if result.stderr:
             sys.stderr.write(result.stderr)
         failed |= result.returncode not in (0, 1)
-        for raw in result.stdout.splitlines():
+        # Not splitlines(): ast-grep leaves U+2028, U+2029 and U+0085 unescaped inside a record.
+        for raw in filter(None, result.stdout.split("\n")):
             match = json.loads(raw)
-            name = order.get(os.path.normpath(match["file"]), match["file"])
             span = match["range"]
-            spans.setdefault(name, []).append((span["start"]["line"] + 1, span["end"]["line"] + 1))
-    return spans, failed
+            spans.setdefault(os.path.abspath(match["file"]), []).append(
+                (span["start"]["line"] + 1, span["end"]["line"] + 1)
+            )
+    # ast-grep answers in the order its threads finish.
+    found = ((path, spans.get(os.path.abspath(path))) for path in paths)
+    return {path: lines for path, lines in found if lines}, failed
 
 
 def run_structural(flags: AtlasFlags, opts: Opts, root: Path, setup: Setup) -> int:

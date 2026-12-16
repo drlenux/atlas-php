@@ -45,6 +45,9 @@ examples/install-agent-hints.sh --search=ast-grep /path/to/slotor   # grep.local
 `.atlas/grep.local` — symlink, который создаёт `install-agent-hints.sh`: на системный `grep`
 (по умолчанию) или на ast-grep (`--search=ast-grep`). Если ссылка ведёт на grep, `atlas-grep.py`
 отдаёт ей неподдерживаемые вызовы; если на ast-grep — резервным остаётся системный `grep`.
+Запускается сама цель ссылки под своим именем, поэтому подходит и `grep` из BusyBox (Alpine).
+Если `grep` в PATH — `atlas-grep.py` или оболочка над ним, установщик и скрипт берут следующий
+настоящий `grep`.
 
 С ast-grep доступен поиск PHP по форме кода в той же области `setup.yaml` (watch, exclude,
 `--area`, `--include-vendor`, `--include/--exclude`), `-r` подразумевается:
@@ -58,6 +61,10 @@ examples/install-agent-hints.sh --search=ast-grep /path/to/slotor   # grep.local
 Поддерживаются `-n -H -h -l -c -q -A/-B/-C --color`; `-c` считает совпадения, а не строки.
 `-i -w -x -o -m -v -E/-F/-P` и `--nodes` — ошибка с кодом 2: grep шаблон ast-grep не поймёт,
 поэтому делегирования нет. Без ast-grep в `grep.local` `--ast` тоже завершается с кодом 2.
+Каталог вне области (`runtime`, путь вне проекта), названный операндом явно, обходится целиком:
+вместе со скрытыми файлами и файлами из `.gitignore`; `--include/--exclude/--exclude-dir` действуют и там.
+Файлы печатаются в порядке операндов и путей, каждый один раз.
+Чтобы найти сам текст `--ast`, передай его значением: `-rn -e --ast common`.
 Проверка: `ATLAS_TEST_AST_GREP=$(command -v ast-grep) python3 examples/atlas-grep_ast_test.py`.
 
 ## atlas-grep.py: где ещё отличается от grep

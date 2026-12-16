@@ -1,4 +1,4 @@
-"""`.atlas/grep.local` backend and `--ast` / `--rule` structural search (OpenSpec atlas-grep-ast).
+"""`.atlas/grep.local` backend and `--ast` / `--rule` structural search (agent-hints HINT-01..04).
 
 Run: python3 examples/atlas-grep_ast_test.py
 ast-grep cases need ATLAS_TEST_AST_GREP=<path to ast-grep> or `ast-grep` on PATH; they are
@@ -6,6 +6,7 @@ skipped otherwise.
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("atlas-grep.py")
+INSTALLER = Path(__file__).with_name("install-agent-hints.sh")
+TIMEOUT = 20  # seconds: a call that keeps starting itself must fail, not hang the suite
 AST_GREP = os.environ.get("ATLAS_TEST_AST_GREP") or shutil.which("ast-grep")
 
 MODEL = textwrap.dedent(
@@ -43,10 +46,30 @@ RULE = textwrap.dedent(
 )
 
 
+SAVE = "<?php $m->save(false);\n"
+# Picks its command from the name it was started by, like BusyBox.
+MULTI_CALL = 'case "${0##*/}" in grep) echo APPLET-GREP;; *) echo "${0##*/}: applet not found" >&2; exit 127;; esac\n'
+
+
 def _executable(path: Path, body: str) -> Path:
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(0o755)
     return path
+
+
+def _bounded(command: list, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    """Run in its own process group and kill the whole group on timeout."""
+    process = subprocess.Popen(
+        command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise AssertionError(f"no result in {TIMEOUT} s: {command}") from None
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
 class Project:
@@ -76,15 +99,23 @@ class Project:
             link.unlink()
         link.symlink_to(target)
 
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def shim_dir(self) -> Path:
+        """Directory that precedes the system grep on PATH (see `run`)."""
+        shims = self.root / "shims"
+        shims.mkdir(exist_ok=True)
+        return shims
+
+    def env(self) -> dict:
+        path = [self.root / "shims", self.bin, "/usr/bin", "/bin"]
+        return dict(os.environ, PATH=os.pathsep.join(str(p) for p in path))
+
     def run(self, *args: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin")
-        return subprocess.run(
-            [sys.executable, str(self.root / ".atlas" / "atlas-grep.py"), *args],
-            cwd=self.root,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        return _bounded([sys.executable, str(self.root / ".atlas" / "atlas-grep.py"), *args], self.root, self.env())
 
     def close(self) -> None:
         self._tmp.cleanup()
@@ -114,6 +145,96 @@ class GrepLocalBackend(unittest.TestCase):
         self.project.link(fake)
         result = self.project.run("-v", "save", "common/M.php")
         self.assertIn("SYSTEM-GREP", result.stdout, result.stderr)
+
+    def test_grep_local_on_atlas_grep_itself_is_skipped(self):
+        self.project.link(self.project.root / ".atlas" / "atlas-grep.py")
+        result = self.project.run("-v", "save", "common/M.php")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "SYSTEM-GREP\n")
+
+    def test_wrapper_around_atlas_grep_on_path_terminates(self):
+        script = self.project.root / ".atlas" / "atlas-grep.py"
+        wrapper = _executable(
+            self.project.shim_dir() / "grep", f'exec "{sys.executable}" "{script}" "$@"\n'
+        )
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    self.project.link(wrapper)
+                result = self.project.run("-v", "save", "common/M.php")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "SYSTEM-GREP\n")
+
+    def test_multi_call_binary_is_started_under_its_own_name(self):
+        tools = self.project.root / "tools"
+        tools.mkdir()
+        box = _executable(tools / "busybox", MULTI_CALL)
+        (tools / "grep").symlink_to(box)
+        self.project.link(tools / "grep")
+        result = self.project.run("-v", "save", "common/M.php")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "APPLET-GREP\n")
+
+
+class InstallerGrepLink(unittest.TestCase):
+    """HINT-01: the installer never links `.atlas/grep.local` to atlas-grep."""
+
+    def setUp(self) -> None:
+        self.project = Project()
+        self.addCleanup(self.project.close)
+        self.link = self.project.root / ".atlas" / "grep.local"
+
+    def install(self) -> None:
+        result = _bounded(
+            ["bash", str(INSTALLER), str(self.project.root)], self.project.root, self.project.env()
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_plain_grep_is_linked(self):
+        self.install()
+        self.assertEqual(os.readlink(self.link), str(self.project.bin / "grep"))
+
+    def test_atlas_grep_on_path_is_skipped(self):
+        script = self.project.root / ".atlas" / "atlas-grep.py"
+        (self.project.shim_dir() / "grep").symlink_to(script)
+        self.install()
+        self.assertEqual(os.readlink(self.link), str(self.project.bin / "grep"))
+
+    def test_wrapper_on_path_is_skipped(self):
+        _executable(self.project.shim_dir() / "grep", 'exec python3 .atlas/atlas-grep.py "$@"\n')
+        self.install()
+        self.assertEqual(os.readlink(self.link), str(self.project.bin / "grep"))
+
+    def test_existing_link_to_atlas_grep_is_replaced_and_others_are_kept(self):
+        self.project.link(self.project.root / ".atlas" / "atlas-grep.py")
+        self.install()
+        self.assertEqual(os.readlink(self.link), str(self.project.bin / "grep"))
+        self.project.link(Path("/usr/bin/grep"))
+        self.install()
+        self.assertEqual(os.readlink(self.link), "/usr/bin/grep")
+
+
+class AtlasFlagsAsValues(unittest.TestCase):
+    """HINT-04: the value of a grep option is never an Atlas option."""
+
+    def setUp(self) -> None:
+        self.project = Project()
+        self.addCleanup(self.project.close)
+        self.project.write("common/flags.php", "<?php // --ast and --nodes\n")
+
+    def test_search_for_the_text_of_an_atlas_option(self):
+        for args in (
+            ("-rn", "-e", "--ast"), ("-rne", "--nodes"), ("-rn", "--regexp", "--ast"), ("-rn", "-e--ast"),
+        ):
+            with self.subTest(args=args):
+                result = self.project.run(*args, "common")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "common/flags.php:1:<?php // --ast and --nodes\n")
+
+    def test_value_that_looks_like_an_atlas_option_goes_to_the_system_grep(self):
+        self.project.link(_executable(self.project.root / "args", 'for a; do echo "$a"; done\n'))
+        result = self.project.run("-v", "--exclude-from", "--nodes", "x", "common/M.php")
+        self.assertIn("--nodes", result.stdout.splitlines(), result.stderr)
 
 
 class AstWithoutAstGrep(unittest.TestCase):
@@ -185,6 +306,58 @@ class AstSearch(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("-i", result.stderr)
         self.assertNotIn("SYSTEM-GREP", result.stdout)
+
+    def test_atlas_option_after_an_option_value(self):
+        result = self.project.run("-A", "1", "--ast", "$M->save()", "-n", "common")
+        self.assertEqual(
+            result.stdout.splitlines(), ["common/M.php:8:    $m->save();", "common/M.php-9-  }"], result.stderr
+        )
+
+    def test_filters_apply_outside_the_setup_scope(self):
+        for rel in ("runtime/A.php", "runtime/B.php", "runtime/old/A.php"):
+            self.project.write(rel, SAVE)
+        result = self.project.run(
+            "--ast", "$M->save(false)", "-l", "--include=A.php", "--exclude-dir=old", "runtime"
+        )
+        self.assertEqual(result.stdout.splitlines(), ["runtime/A.php"], result.stderr)
+        result = self.project.run("--ast", "$M->save(false)", "-l", "--exclude=A.php", "runtime/A.php")
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+
+    def test_filters_outside_the_project_use_the_path_inside_the_operand(self):
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / "A.php").write_text(SAVE)
+            name = Path(other).name
+            result = self.project.run("--ast", "$M->save(false)", "-l", f"--exclude-dir={name}", other)
+            self.assertEqual(result.stdout.splitlines(), [f"{other}/A.php"], result.stderr)
+
+    def test_ignored_and_hidden_files_of_a_named_directory_are_searched(self):
+        self.project.write("runtime/.gitignore", "*\n!.gitignore\n")
+        self.project.write("runtime/.cache/B.php", SAVE)
+        subprocess.run(["git", "init", "-q", "."], cwd=self.project.root, check=True)
+        result = self.project.run("--ast", "$M->save(false)", "-l", "runtime")
+        self.assertEqual(result.stdout.splitlines(), ["runtime/.cache/B.php", "runtime/M.php"], result.stderr)
+
+    def test_unicode_line_separators_in_a_match(self):
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(separator=hex(ord(separator))):
+                self.project.write("common/M.php", f'<?php $m->save("a{separator}b");\n')
+                result = self.project.run("--ast", "$M->save($A)", "-n", "common")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f'common/M.php:1:<?php $m->save("a{separator}b");\n')
+
+    def test_files_are_printed_in_path_order(self):
+        names = [f"common/F{i:02}.php" for i in range(40)]
+        for i, name in enumerate(names):
+            # Larger files first: parallel workers finish them later.
+            self.project.write(name, SAVE + "$a = [1, 2, 3];\n" * (40 - i) * 50)
+        for _ in range(3):
+            result = self.project.run("--ast", "$M->save(false)", "-l", "common")
+            self.assertEqual(result.stdout.splitlines(), [*names, "common/M.php"], result.stderr)
+
+    def test_overlapping_operands_count_a_file_once(self):
+        absolute = str(self.project.root / "common")
+        result = self.project.run("--ast", "$M->save(false)", "-c", "common", "common/M.php", "./common", absolute)
+        self.assertEqual(result.stdout.splitlines(), ["common/M.php:2"], result.stderr)
 
 
 if __name__ == "__main__":

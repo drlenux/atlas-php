@@ -1,5 +1,6 @@
 //! Native, bounded PHP structural analysis. Source is data, never executable input.
 mod builtins;
+mod comments;
 pub mod doc;
 mod expression;
 mod flow;
@@ -9,6 +10,7 @@ use crate::{
     analyzer::{incremental, AnalysisOptions, LanguagePlugin, MemberSource, SourceFile},
     domain::{Diagnostic, Edge, GraphSnapshot, Node},
 };
+use comments::CommentOwners;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use syntax::{Class, Function, Unit};
@@ -96,6 +98,12 @@ fn analyze_files(
                 for function in declarations.functions.values_mut() {
                     function.unit = unit_index;
                 }
+                project.spans.extend(
+                    declarations
+                        .spans(&unit)
+                        .into_iter()
+                        .map(|(start, after)| ((unit_index, start), after)),
+                );
                 project.units.push(std::sync::Arc::new(unit));
                 project.classes.extend(declarations.classes);
                 project.functions.extend(declarations.functions);
@@ -155,6 +163,14 @@ fn analyze_files(
         })
         .cloned()
         .collect();
+    let analyzed: BTreeSet<usize> = functions.iter().map(|f| f.unit).collect();
+    let comments = CommentOwners::build(
+        &project.units,
+        project
+            .functions
+            .values()
+            .filter(|f| analyzed.contains(&f.unit)),
+    );
     // Two passes over the same functions: total is 2× so the bar stays honest.
     options.progress.phase(
         "analysis",
@@ -185,6 +201,7 @@ fn analyze_files(
             &base_nodes,
             relation_edge_count,
             &project,
+            &comments,
             options,
             workers,
         )?;
@@ -223,6 +240,7 @@ fn analyze_files(
             &base_nodes,
             relation_edge_count,
             &project,
+            &comments,
             options,
             workers,
         )?;
@@ -289,6 +307,7 @@ fn analyze_files(
     project.classes = BTreeMap::new();
     project.functions = BTreeMap::new();
     project.closures = BTreeMap::new();
+    project.spans = HashMap::new();
     project.index = ClassIndex::default();
     project.origins();
     options.check(project.nodes.len() + project.edges.len())?;
@@ -368,6 +387,7 @@ fn run_flow_pass(
     base_nodes: &BTreeMap<String, Node>,
     relation_edge_count: usize,
     project: &Project<'_>,
+    comments: &CommentOwners,
     options: &AnalysisOptions,
     workers: usize,
 ) -> Result<Vec<Result<FlowDelta, String>>, String> {
@@ -388,9 +408,12 @@ fn run_flow_pass(
                 index: &project.index,
                 functions: &project.functions,
                 closures: &project.closures,
+                comments,
+                declarations: &project.spans,
                 nodes: NodesMap {
                     base: base_nodes,
                     local: BTreeMap::new(),
+                    added: 0,
                 },
                 edges: BTreeMap::new(),
                 diagnostics: Vec::new(),
@@ -492,6 +515,8 @@ fn parse_file(
 pub(super) struct NodesMap<'a> {
     base: &'a BTreeMap<String, Node>,
     local: BTreeMap<String, Node>,
+    /// Keys of `local` that `base` does not have: `len` is asked for on every statement.
+    added: usize,
 }
 impl NodesMap<'_> {
     pub(super) fn contains_key(&self, id: &str) -> bool {
@@ -505,15 +530,13 @@ impl NodesMap<'_> {
         self.local.get_mut(id)
     }
     pub(super) fn insert(&mut self, id: String, node: Node) -> Option<Node> {
+        if !self.contains_key(&id) {
+            self.added += 1;
+        }
         self.local.insert(id, node)
     }
     pub(super) fn len(&self) -> usize {
-        self.base.len()
-            + self
-                .local
-                .keys()
-                .filter(|id| !self.base.contains_key(*id))
-                .count()
+        self.base.len() + self.added
     }
 }
 impl std::ops::Index<&str> for NodesMap<'_> {
@@ -541,6 +564,9 @@ pub(super) struct FlowHost<'a> {
     pub(super) index: &'a ClassIndex,
     pub(super) functions: &'a BTreeMap<String, Function>,
     pub(super) closures: &'a BTreeMap<(usize, usize), String>,
+    pub(super) comments: &'a CommentOwners,
+    /// `(unit, first token)` → token after the declaration, see `Declarations::spans`.
+    pub(super) declarations: &'a HashMap<(usize, usize), usize>,
     pub(super) nodes: NodesMap<'a>,
     pub(super) edges: BTreeMap<String, Edge>,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -632,6 +658,7 @@ pub(super) struct Project<'a> {
     index: ClassIndex,
     functions: BTreeMap<String, Function>,
     closures: BTreeMap<(usize, usize), String>,
+    spans: HashMap<(usize, usize), usize>,
     nodes: BTreeMap<String, Node>,
     edges: BTreeMap<String, Edge>,
     diagnostics: Vec<Diagnostic>,
@@ -645,6 +672,7 @@ impl<'a> Project<'a> {
             index: ClassIndex::default(),
             functions: BTreeMap::new(),
             closures: BTreeMap::new(),
+            spans: HashMap::new(),
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             diagnostics: Vec::new(),
