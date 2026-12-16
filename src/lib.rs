@@ -2,6 +2,7 @@
 pub mod analysis_checkpoint;
 pub mod analyzer;
 pub mod config;
+pub mod consistency;
 pub(crate) mod diagnostics_log;
 pub mod docs;
 pub mod domain;

@@ -1,6 +1,6 @@
 use crate::{
     analyzer::{
-        incremental::{declaration_surface, Surface},
+        incremental::{stale_dependents, Baseline},
         AnalysisOptions, Incremental, PluginRegistry, SourceFile,
     },
     config::Config,
@@ -29,10 +29,11 @@ pub struct IndexCoordinator {
     /// What the last successful publication was built from (incremental baseline).
     published: Option<Published>,
     last_scope: Option<BTreeSet<String>>,
+    memory: MemoryBudget,
 }
 struct Published {
     files: FileHashes,
-    surface: Surface,
+    baseline: Baseline,
 }
 pub struct PreparedIndex {
     snapshot: GraphSnapshot,
@@ -40,15 +41,21 @@ pub struct PreparedIndex {
     spill_dir: Option<PathBuf>,
     indexed_paths: Vec<String>,
     observed: FileHashes,
-    surface: Surface,
+    baseline: Baseline,
     /// `Some` for an incremental build: the only paths it publishes.
     scope: Option<BTreeSet<String>>,
+    /// The sources are those of the last publication: nothing was analyzed.
+    unchanged: bool,
 }
 impl IndexCoordinator {
     pub fn new(config: Config) -> Self {
+        Self::with_plugins(config, crate::plugins::registry())
+    }
+    pub fn with_plugins(config: Config, plugins: PluginRegistry) -> Self {
         Self {
+            memory: MemoryBudget::from_limit_mb(config.memory_limit_mb),
             config,
-            plugins: crate::plugins::registry(),
+            plugins,
             progress: IndexingProgress::default(),
             // File log comes from `with_log` in serve/index (one open). Tests stay silent.
             log: AtlasLog::default(),
@@ -56,15 +63,9 @@ impl IndexCoordinator {
             last_scope: None,
         }
     }
-    pub fn with_plugins(config: Config, plugins: PluginRegistry) -> Self {
-        Self {
-            config,
-            plugins,
-            progress: IndexingProgress::default(),
-            log: AtlasLog::default(),
-            published: None,
-            last_scope: None,
-        }
+    /// Replace the budget derived from the configuration.
+    pub fn set_memory(&mut self, memory: MemoryBudget) {
+        self.memory = memory;
     }
     pub fn with_log(mut self, log: AtlasLog) -> Self {
         self.log = log;
@@ -105,8 +106,11 @@ impl IndexCoordinator {
             return Ok(false);
         }
         let nodes = service.declaration_nodes().map_err(|e| e.to_string())?;
-        let surface = declaration_surface(&nodes);
-        self.published = Some(Published { files, surface });
+        let edges = service.feeding_edges().map_err(|e| e.to_string())?;
+        self.published = Some(Published {
+            baseline: Baseline::new(files.keys().cloned().collect(), &nodes, &edges),
+            files,
+        });
         Ok(true)
     }
 
@@ -135,13 +139,14 @@ impl IndexCoordinator {
                         spill_dir: None,
                         indexed_paths: Vec::new(),
                         observed: before.files.clone(),
-                        surface: published.surface.clone(),
+                        baseline: published.baseline.clone(),
                         scope: Some(BTreeSet::new()),
+                        unchanged: true,
                     });
                 }
             }
         }
-        let context = self
+        let mut context = self
             .published
             .as_ref()
             .filter(|_| incremental)
@@ -161,10 +166,10 @@ impl IndexCoordinator {
                 std::sync::Arc::new(Incremental::new(
                     changed,
                     removed,
-                    published.surface.clone(),
+                    published.baseline.clone(),
                 ))
             });
-        let options = AnalysisOptions {
+        let mut options = AnalysisOptions {
             language_versions: self.config.language_versions.clone(),
             max_graph_elements: self.config.max_graph_elements,
             deadline: Instant::now() + Duration::from_secs(self.config.analysis_timeout_secs),
@@ -179,7 +184,7 @@ impl IndexCoordinator {
             incremental: context.clone(),
             areas: self.config.areas.clone(),
             log: self.log.clone(),
-            memory: MemoryBudget::from_limit_mb(self.config.memory_limit_mb),
+            memory: self.memory.clone(),
             checkpoint_dir: Some(crate::analysis_checkpoint::dir_for_project(
                 &self.config.project_root,
             )),
@@ -288,20 +293,46 @@ impl IndexCoordinator {
                 Err(diagnostic) => diagnostics.push(diagnostic),
             }
         }
-        let mut snapshot = self.plugins.analyze(
-            &sources,
-            &self.config.language_plugins,
-            &self.config.framework_plugins,
-            &options,
-        )?;
+        let mut snapshot = loop {
+            let snapshot = self.plugins.analyze(
+                &sources,
+                &self.config.language_plugins,
+                &self.config.framework_plugins,
+                &options,
+            )?;
+            let Some(current) = &context else {
+                break snapshot;
+            };
+            let Some(scope) = current.scope() else {
+                break snapshot;
+            };
+            let stale =
+                stale_dependents(current, &scope, &sources, &snapshot.nodes, &snapshot.edges);
+            if stale.is_empty() {
+                break snapshot;
+            }
+            // The scope only grows, so this ends; too wide a scope becomes a full rebuild.
+            if let Some(dir) = &snapshot.spill_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            context = Some(std::sync::Arc::new(current.with_stale(stale)));
+            options.incremental = context.clone();
+        };
         // Shared Arc texts may still live in Units until PHP finalize; drop the
         // indexer-owned Vec so only plugin-held Arcs remain, then ask glibc to trim.
         drop(sources);
         memory_budget::trim_allocator();
         snapshot.diagnostics.extend(diagnostics);
-        let surface = declaration_surface(&snapshot.nodes);
-        let scope = context.and_then(|context| context.scope());
+        let mut baseline = Baseline::new(
+            before.files.keys().cloned().collect(),
+            &snapshot.nodes,
+            &snapshot.edges,
+        );
+        let scope = context.as_ref().and_then(|context| context.scope());
         if let Some(scope) = &scope {
+            if let Some(context) = &context {
+                baseline.keep_outside(scope, &context.previous);
+            }
             // Unchanged files keep their published facts; publish only the scope.
             retain_snapshot_paths(&mut snapshot, |path| scope.contains(path));
         }
@@ -376,8 +407,9 @@ impl IndexCoordinator {
             spill_dir,
             indexed_paths,
             observed: before.files,
-            surface,
+            baseline,
             scope,
+            unchanged: false,
         })
     }
     pub fn publish(
@@ -387,16 +419,12 @@ impl IndexCoordinator {
     ) -> Result<IndexReport, String> {
         let baseline = Published {
             files: prepared.observed.clone(),
-            surface: std::mem::take(&mut prepared.surface),
+            baseline: std::mem::take(&mut prepared.baseline),
         };
         let scope = prepared.scope.clone();
         let spill_dir = prepared.spill_dir.clone();
         // Unchanged tree: keep graph, refresh baseline hashes only.
-        let noop = prepared.indexed_paths.is_empty()
-            && prepared.scope.as_ref().is_some_and(|s| s.is_empty())
-            && prepared.snapshot.nodes.is_empty()
-            && prepared.spill_dir.is_none();
-        let result = if noop {
+        let result = if prepared.unchanged {
             service
                 .touch_source_baseline(&baseline.files)
                 .map_err(|e| e.to_string())

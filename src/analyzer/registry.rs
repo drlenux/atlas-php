@@ -144,7 +144,9 @@ impl PluginRegistry {
                     cached
                 } else {
                     let graph = language.analyze_with_members(&selected, options, &members)?;
-                    if !frameworks_of_language.is_empty() {
+                    // A spilled or partial graph cannot be restored from memory rows alone.
+                    let complete = graph.spill_dir.is_none() && options.incremental.is_none();
+                    if complete && !frameworks_of_language.is_empty() {
                         let _ = crate::analysis_checkpoint::save(
                             dir,
                             language.id(),
@@ -198,7 +200,7 @@ impl PluginRegistry {
         if frameworks.iter().any(|id| id == "yii2") {
             crate::plugins::yii2::apply_merged_column_types(&mut result);
         }
-        label_areas(&mut result, &options.areas);
+        super::label_areas(&mut result, &options.areas);
         Ok(result)
     }
     fn language(&self, id: &str) -> Result<&dyn LanguagePlugin, String> {
@@ -264,18 +266,6 @@ fn merge_language_graph(into: &mut GraphSnapshot, mut from: GraphSnapshot) {
     into.diagnostics.extend(from.diagnostics);
 }
 
-/// Every node under an area carries its prefix (`metadata.area`), whatever the plugin.
-fn label_areas(graph: &mut GraphSnapshot, areas: &[crate::domain::Area]) {
-    if areas.is_empty() {
-        return;
-    }
-    for node in &mut graph.nodes {
-        if let Some(area) = crate::domain::area_of(areas, &node.span.path) {
-            node.metadata["area"] = serde_json::json!(area.prefix);
-        }
-    }
-}
-
 fn unique(ids: &[String], kind: &str) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for id in ids {
@@ -322,5 +312,23 @@ impl super::MemberSource for FrameworkMembers<'_> {
             result.diagnostics.extend(members.diagnostics);
         }
         Ok(result)
+    }
+    fn dependents(&self, added: &BTreeSet<String>) -> BTreeSet<String> {
+        if added.is_empty() {
+            return BTreeSet::new();
+        }
+        self.frameworks
+            .iter()
+            .flat_map(|framework| framework.dependents(self.files, added))
+            .collect()
+    }
+    fn needed_occurrences(&self, chunk: &GraphSnapshot) -> super::OccurrenceIds {
+        let mut result = super::OccurrenceIds::default();
+        for framework in &self.frameworks {
+            let needed = framework.needed_occurrences(chunk);
+            result.nodes.extend(needed.nodes);
+            result.edges.extend(needed.edges);
+        }
+        result
     }
 }

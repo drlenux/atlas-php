@@ -1,14 +1,15 @@
 //! Yii2 urlManager rules, controller/action convention, and URL string sites.
+use super::graph_index::GraphIndex;
 use super::syntax::{self, Expression, Names};
 use crate::analyzer::{AnalysisOptions, SourceFile};
-use crate::domain::{Edge, GraphSnapshot, Node};
+use crate::domain::{Edge, Node};
 use crate::plugins::php::tokens::{tokenize, TokenKind};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn enrich_urls(
     files: &[SourceFile],
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     options: &AnalysisOptions,
 ) -> Result<(), String> {
     // Two file passes (rules, then Url::to / asset sites); total stays honest under workers.
@@ -98,15 +99,14 @@ pub(super) fn enrich_urls(
             slot.expect("yii2 url rules worker filled its slot")?,
         );
     }
-    let mut known: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut route_ids = BTreeMap::new();
     for (key, fact) in &routes {
         let id = format!("route:{key}");
         route_ids.insert(key.clone(), id.clone());
-        if !known.insert(id.clone()) {
+        if graph.has_node(&id) {
             continue;
         }
-        graph.nodes.push(Node {
+        graph.push_node(Node {
             id: id.clone(),
             kind: "route".into(),
             name: fact.route.clone(),
@@ -125,7 +125,7 @@ pub(super) fn enrich_urls(
             revision: 0,
         });
         for action in &fact.actions {
-            graph.edges.push(edge(
+            graph.push_edge(edge(
                 "handles",
                 &id,
                 Some(action.clone()),
@@ -157,11 +157,13 @@ pub(super) fn enrich_urls(
     for slot in ref_slots {
         let (nodes, edges) = slot.expect("yii2 url refs worker filled its slot")?;
         for node in nodes {
-            if known.insert(node.id.clone()) {
-                graph.nodes.push(node);
+            if !graph.has_node(&node.id) {
+                graph.push_node(node);
             }
         }
-        graph.edges.extend(edges);
+        for edge in edges {
+            graph.push_edge(edge);
+        }
     }
     Ok(())
 }

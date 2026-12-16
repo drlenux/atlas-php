@@ -14,6 +14,17 @@ docker run --rm "$ATLAS_IMAGE" plugins
 docker compose -f docker-compose.build.yml push atlas
 ```
 
+Перед `push` проверьте новый образ на большом проекте. Команда `check` правит временную копию исходников и сравнивает граф после правок с полной пересборкой. Файлы проекта и рабочая база не меняются:
+
+```sh
+docker run --rm -v /path/to/project:/project:ro \
+  -e ATLAS_PROJECT_ROOT=/project -e ATLAS_DATABASE_URL=unused \
+  -e ATLAS_AGENT_TOKEN=check -e ATLAS_REVIEW_TOKEN=check-review \
+  "$ATLAS_IMAGE" check 5
+```
+
+Число — сколько файлов править для каждого вида правки, по умолчанию 5. Код завершения 0 означает, что графы совпали; иначе каждое расхождение выведено строкой `DIFFERENCE`, и публиковать образ нельзя. Граф хранится в памяти. Чтобы проверить и запросы PostgreSQL, задайте `ATLAS_CHECK_DATABASE_URL` с адресом отдельной пустой базы; базу с графом команда не примет.
+
 Dockerfile собирает только образ приложения (`debian-slim` + бинарник). БД в Compose — `pgvector/pgvector:pg17` (`ATLAS_DB_IMAGE`); свой db-образ не публикуется. Пароли, токены и каталог проекта задаются только при запуске Compose. Volume, созданный со stock `postgres:17`, нужно пересоздать: в нём нет расширения vector.
 
 Имеется в виду публикация конкретного `ATLAS_IMAGE`; дополнительных `latest` команды не создают.

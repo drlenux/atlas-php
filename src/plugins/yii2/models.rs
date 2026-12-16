@@ -1,6 +1,7 @@
 //! ActiveRecord `tableName()` → `maps_table`; attributes from `rules()` /
 //! `behaviors()` → virtual properties + `maps_column` (columns need not be
 //! declared as PHP properties).
+use super::graph_index::GraphIndex;
 use super::syntax::{self, Expression, Names};
 use super::{method_source, Index, RELATION_BASES};
 use crate::analyzer::{AnalysisOptions, SourceFile};
@@ -180,13 +181,13 @@ pub(super) fn collect_table_links(
     Ok(links)
 }
 
-pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>) {
+pub(super) fn apply_table_links(graph: &mut GraphIndex<'_>, links: Vec<TableLink>) {
     for link in links {
         let table_id = format!("table:{}.{}", link.schema, link.table);
         ensure_table_node(graph, &link, &table_id);
         let maps_table = format!("edge:maps_table:{}:{table_id}", link.class_id);
-        if !graph.edges.iter().any(|e| e.id == maps_table) {
-            graph.edges.push(Edge {
+        if !graph.has_edge(&maps_table) {
+            graph.push_edge(Edge {
                 id: maps_table,
                 kind: "maps_table".into(),
                 from: link.class_id.clone(),
@@ -205,8 +206,8 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
         }
         for attr in &link.attributes {
             let prop_id = format!("property:{}::${}", link.class_qn, attr.name);
-            if !graph.nodes.iter().any(|n| n.id == prop_id) {
-                graph.nodes.push(Node {
+            if !graph.has_node(&prop_id) {
+                graph.push_node(Node {
                     id: prop_id.clone(),
                     kind: "property".into(),
                     name: format!("${}", attr.name),
@@ -230,8 +231,8 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
                 });
             }
             let contains_prop = format!("edge:contains:{}:{prop_id}", link.class_id);
-            if !graph.edges.iter().any(|e| e.id == contains_prop) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&contains_prop) {
+                graph.push_edge(Edge {
                     id: contains_prop,
                     kind: "contains".into(),
                     from: link.class_id.clone(),
@@ -251,8 +252,8 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
                 });
             }
             let column_id = format!("column:{}.{}.{}", link.schema, link.table, attr.name);
-            if !graph.nodes.iter().any(|n| n.id == column_id) {
-                graph.nodes.push(Node {
+            if !graph.has_node(&column_id) {
+                graph.push_node(Node {
                     id: column_id.clone(),
                     kind: "column".into(),
                     name: attr.name.clone(),
@@ -273,8 +274,8 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
                     revision: 0,
                 });
                 let contains_col = format!("edge:contains:{table_id}:{column_id}");
-                if !graph.edges.iter().any(|e| e.id == contains_col) {
-                    graph.edges.push(Edge {
+                if !graph.has_edge(&contains_col) {
+                    graph.push_edge(Edge {
                         id: contains_col,
                         kind: "contains".into(),
                         from: table_id.clone(),
@@ -294,8 +295,8 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
                 }
             }
             let maps_col = format!("edge:maps_column:{prop_id}:{column_id}");
-            if !graph.edges.iter().any(|e| e.id == maps_col) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&maps_col) {
+                graph.push_edge(Edge {
                     id: maps_col,
                     kind: "maps_column".into(),
                     from: prop_id,
@@ -321,13 +322,13 @@ pub(super) fn apply_table_links(graph: &mut GraphSnapshot, links: Vec<TableLink>
     }
 }
 
-fn ensure_table_node(graph: &mut GraphSnapshot, link: &TableLink, table_id: &str) {
-    if graph.nodes.iter().any(|n| n.id == table_id) {
+fn ensure_table_node(graph: &mut GraphIndex<'_>, link: &TableLink, table_id: &str) {
+    if graph.has_node(table_id) {
         return;
     }
     let schema_id = format!("schema:{}", link.schema);
-    if !graph.nodes.iter().any(|n| n.id == schema_id) {
-        graph.nodes.push(Node {
+    if !graph.has_node(&schema_id) {
+        graph.push_node(Node {
             id: schema_id.clone(),
             kind: "schema".into(),
             name: link.schema.clone(),
@@ -341,7 +342,7 @@ fn ensure_table_node(graph: &mut GraphSnapshot, link: &TableLink, table_id: &str
             revision: 0,
         });
     }
-    graph.nodes.push(Node {
+    graph.push_node(Node {
         id: table_id.to_owned(),
         kind: "table".into(),
         name: link.table.clone(),
@@ -357,8 +358,8 @@ fn ensure_table_node(graph: &mut GraphSnapshot, link: &TableLink, table_id: &str
         revision: 0,
     });
     let contains_id = format!("edge:contains:{schema_id}:{table_id}");
-    if !graph.edges.iter().any(|e| e.id == contains_id) {
-        graph.edges.push(Edge {
+    if !graph.has_edge(&contains_id) {
+        graph.push_edge(Edge {
             id: contains_id,
             kind: "contains".into(),
             from: schema_id,
@@ -466,7 +467,7 @@ fn collect_attributes(
 }
 
 /// Mirror `sql_reads`/`sql_writes` onto mapped model properties (site → property).
-pub(super) fn link_sql_sites_to_properties(graph: &mut GraphSnapshot) {
+pub(super) fn link_sql_sites_to_properties(graph: &mut GraphIndex<'_>) {
     let prop_for_column: BTreeMap<String, Vec<String>> = {
         let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for edge in graph.edges.iter().filter(|e| e.kind == "maps_column") {
@@ -493,7 +494,7 @@ pub(super) fn link_sql_sites_to_properties(graph: &mut GraphSnapshot) {
         };
         for prop in props {
             let id = format!("edge:{}:{}:{}:prop", edge.kind, edge.from, prop);
-            if graph.edges.iter().any(|e| e.id == id) {
+            if graph.has_edge(&id) {
                 continue;
             }
             let mut metadata = edge.metadata.clone();
@@ -511,11 +512,13 @@ pub(super) fn link_sql_sites_to_properties(graph: &mut GraphSnapshot) {
             });
         }
     }
-    graph.edges.extend(extras);
+    for edge in extras {
+        graph.push_edge(edge);
+    }
 }
 
 /// After `maps_table`, promote DDL/`sql` columns on the table into model attrs.
-pub(super) fn apply_ddl_column_links(graph: &mut GraphSnapshot) {
+pub(super) fn apply_ddl_column_links(graph: &mut GraphIndex<'_>) {
     let maps: Vec<(String, String, String, usize)> = graph
         .edges
         .iter()
@@ -529,28 +532,31 @@ pub(super) fn apply_ddl_column_links(graph: &mut GraphSnapshot) {
             ))
         })
         .collect();
+    let mut columns_of: BTreeMap<String, Vec<(String, String)>> = maps
+        .iter()
+        .map(|(_, table_id, ..)| (table_id.clone(), Vec::new()))
+        .collect();
+    for edge in graph.edges.iter().filter(|e| e.kind == "contains") {
+        let Some(columns) = columns_of.get_mut(&edge.from) else {
+            continue;
+        };
+        let column = edge.to.as_deref().and_then(|id| graph.node(id));
+        if let Some(node) = column.filter(|n| n.kind == "column") {
+            columns.push((node.id.clone(), node.name.clone()));
+        }
+    }
     for (class_id, table_id, path, line) in maps {
         let class_qn = class_id
             .strip_prefix("class:")
             .unwrap_or(class_id.as_str())
             .to_owned();
-        let columns: Vec<(String, String)> = graph
-            .edges
-            .iter()
-            .filter(|e| e.kind == "contains" && e.from == table_id)
-            .filter_map(|e| {
-                let col_id = e.to.as_deref()?;
-                let node = graph.nodes.iter().find(|n| n.id == col_id)?;
-                (node.kind == "column").then(|| (col_id.to_owned(), node.name.clone()))
-            })
-            .collect();
-        for (column_id, attr) in columns {
-            if !is_attr_name(&attr) {
+        for (column_id, attr) in &columns_of[&table_id] {
+            if !is_attr_name(attr) {
                 continue;
             }
             let prop_id = format!("property:{class_qn}::${attr}");
-            if !graph.nodes.iter().any(|n| n.id == prop_id) {
-                graph.nodes.push(Node {
+            if !graph.has_node(&prop_id) {
+                graph.push_node(Node {
                     id: prop_id.clone(),
                     kind: "property".into(),
                     name: format!("${attr}"),
@@ -574,8 +580,8 @@ pub(super) fn apply_ddl_column_links(graph: &mut GraphSnapshot) {
                 });
             }
             let contains_prop = format!("edge:contains:{class_id}:{prop_id}");
-            if !graph.edges.iter().any(|e| e.id == contains_prop) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&contains_prop) {
+                graph.push_edge(Edge {
                     id: contains_prop,
                     kind: "contains".into(),
                     from: class_id.clone(),
@@ -595,12 +601,12 @@ pub(super) fn apply_ddl_column_links(graph: &mut GraphSnapshot) {
                 });
             }
             let maps_col = format!("edge:maps_column:{prop_id}:{column_id}");
-            if !graph.edges.iter().any(|e| e.id == maps_col) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&maps_col) {
+                graph.push_edge(Edge {
                     id: maps_col,
                     kind: "maps_column".into(),
                     from: prop_id,
-                    to: Some(column_id),
+                    to: Some(column_id.clone()),
                     span: SourceSpan {
                         path: path.clone(),
                         start_line: line,
@@ -641,11 +647,7 @@ pub(super) fn copy_column_types(graph: &mut GraphSnapshot) {
             Some((edge.from.clone(), ty.clone()))
         })
         .collect();
-    for (prop_id, ty) in prop_types {
-        if let Some(node) = graph.nodes.iter_mut().find(|n| n.id == prop_id) {
-            node.metadata["column_type"] = json!(ty);
-        }
-    }
+    set_column_types(graph, prop_types);
     stamp_dirty_column_types(graph);
 }
 
@@ -675,8 +677,14 @@ fn stamp_dirty_column_types(graph: &mut GraphSnapshot) {
         edge.metadata["column_type"] = json!(ty);
         sites.push((edge.from.clone(), ty.clone()));
     }
-    for (site_id, ty) in sites {
-        if let Some(node) = graph.nodes.iter_mut().find(|n| n.id == site_id) {
+    set_column_types(graph, sites);
+}
+
+/// The last type given for a node wins.
+fn set_column_types(graph: &mut GraphSnapshot, types: Vec<(String, String)>) {
+    let types: BTreeMap<String, String> = types.into_iter().collect();
+    for node in &mut graph.nodes {
+        if let Some(ty) = types.get(&node.id) {
             node.metadata["column_type"] = json!(ty);
         }
     }
@@ -1131,4 +1139,62 @@ fn is_attr_name(name: &str) -> bool {
                 | "targetclass"
                 | "targetattribute"
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// INDEX-10: attributes × graph size took minutes when every lookup walked the graph.
+    #[test]
+    fn table_links_scale_with_attributes_not_with_the_graph() {
+        let mut graph = GraphSnapshot {
+            nodes: (0..200_000)
+                .map(|i| Node {
+                    id: format!("method:Filler::m{i}"),
+                    kind: "method".into(),
+                    name: format!("m{i}"),
+                    qualified_name: format!("Filler::m{i}"),
+                    span: SourceSpan {
+                        path: "Filler.php".into(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    metadata: json!({}),
+                    trust: 1,
+                    revision: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let links = || -> Vec<TableLink> {
+            (0..1_000)
+                .map(|class| TableLink {
+                    class_id: format!("class:M{class}"),
+                    class_qn: format!("M{class}"),
+                    class_path: format!("M{class}.php"),
+                    class_line: 1,
+                    schema: "public".into(),
+                    table: format!("t{class}"),
+                    attributes: (0..20)
+                        .map(|attr| AttrFact {
+                            name: format!("a{attr}"),
+                            evidence: "rules",
+                            line: 1,
+                        })
+                        .collect(),
+                })
+                .collect()
+        };
+        let started = Instant::now();
+        apply_table_links(&mut GraphIndex::new(&mut graph), links());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // schema + tables + (property, column) per attribute
+        assert_eq!(graph.nodes.len(), 200_000 + 1 + 1_000 + 40_000);
+        let edges = graph.edges.len();
+        apply_table_links(&mut GraphIndex::new(&mut graph), links());
+        assert_eq!(graph.nodes.len(), 241_001);
+        assert_eq!(graph.edges.len(), edges);
+    }
 }

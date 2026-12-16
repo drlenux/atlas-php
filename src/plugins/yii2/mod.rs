@@ -1,14 +1,17 @@
 //! Native Yii 2 enrichment. Consumes PHP facts and source text; never executes project code.
 mod events;
+mod graph_index;
 mod models;
+mod occurrences;
 mod params;
 mod syntax;
 mod urls;
 mod views;
 
-use crate::analyzer::{AnalysisOptions, FrameworkPlugin, SourceFile};
+use crate::analyzer::{AnalysisOptions, FrameworkPlugin, OccurrenceIds, SourceFile};
 use crate::domain::{Diagnostic, Edge, GraphSnapshot, Node};
 use crate::plugins::php::tokens::{tokenize, Token, TokenKind};
+use graph_index::GraphIndex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use syntax::{Classes, Expression, Names};
@@ -55,6 +58,12 @@ impl FrameworkPlugin for Yii2Plugin {
             diagnostics,
             spill_dir: None,
         })
+    }
+    fn dependents(&self, files: &[SourceFile], added: &BTreeSet<String>) -> BTreeSet<String> {
+        views::files_naming(files, added)
+    }
+    fn needed_occurrences(&self, chunk: &GraphSnapshot) -> OccurrenceIds {
+        occurrences::needed(chunk)
     }
     fn enrich(
         &self,
@@ -209,13 +218,14 @@ impl FrameworkPlugin for Yii2Plugin {
         }
         graph.edges.extend(dispatches);
         graph.edges.extend(rules_edges);
-        models::apply_table_links(graph, table_links);
-        models::apply_ddl_column_links(graph);
-        models::link_sql_sites_to_properties(graph);
-        urls::enrich_urls(files, graph, options)?;
-        events::enrich_events(files, graph, options)?;
-        views::enrich_views(files, graph, options)?;
-        params::enrich_params(files, graph, options)?;
+        let mut indexed = GraphIndex::new(graph);
+        models::apply_table_links(&mut indexed, table_links);
+        models::apply_ddl_column_links(&mut indexed);
+        models::link_sql_sites_to_properties(&mut indexed);
+        urls::enrich_urls(files, &mut indexed, options)?;
+        events::enrich_events(files, &mut indexed, options)?;
+        views::enrich_views(files, &mut indexed, options)?;
+        params::enrich_params(files, &mut indexed, options)?;
         options.check(graph.nodes.len() + graph.edges.len() + graph.diagnostics.len())
     }
 }
@@ -963,6 +973,12 @@ fn rules_validator_edges(
     options
         .progress
         .set_workers(workers.min(rules_methods.len().max(1)));
+    let known: BTreeSet<&str> = graph
+        .edges
+        .iter()
+        .map(|e| e.id.as_str())
+        .filter(|id| id.starts_with("edge:calls:rules:"))
+        .collect();
     let mut slots: Vec<Option<Result<Vec<Edge>, String>>> =
         rules_methods.iter().map(|_| None).collect();
     crate::parallel::try_for_each_mut(
@@ -972,7 +988,7 @@ fn rules_validator_edges(
         |_, position, slot| {
             let rules = rules_methods[position];
             options.progress.work_started(&rules.span.path);
-            let outcome = rules_edges_for_method(index, files, graph, options, rules);
+            let outcome = rules_edges_for_method(index, files, graph, &known, options, rules);
             options.progress.work_finished(&rules.span.path);
             *slot = Some(outcome);
             Ok(())
@@ -989,6 +1005,7 @@ fn rules_edges_for_method(
     index: &Index,
     files: &[SourceFile],
     graph: &GraphSnapshot,
+    known: &BTreeSet<&str>,
     options: &AnalysisOptions,
     rules: &Node,
 ) -> Result<Vec<Edge>, String> {
@@ -1059,9 +1076,7 @@ fn rules_edges_for_method(
                 method_body_start_line(rules, files).saturating_add(line.saturating_sub(1));
             for target in targets {
                 let edge_id = format!("edge:calls:rules:{}:{}:{abs_line}", rules.id, target.id);
-                if out.iter().any(|e: &Edge| e.id == edge_id)
-                    || graph.edges.iter().any(|e| e.id == edge_id)
-                {
+                if out.iter().any(|e: &Edge| e.id == edge_id) || known.contains(edge_id.as_str()) {
                     continue;
                 }
                 out.push(Edge {

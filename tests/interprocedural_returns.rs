@@ -165,3 +165,24 @@ fn relation_getter_returns_active_query_of_related_model() {
     let get_wallets = call(&g, "getWallets", "$user");
     assert_ne!(get_wallets.metadata["resolution"], "unresolved");
 }
+
+/// INDEX-17: more functions than one inference step, the callee comes last.
+#[test]
+fn inferred_types_do_not_depend_on_the_order_of_functions() {
+    let filler: String = (0..600)
+        .map(|i| format!("function m{i:03}() {{ return 1; }}\n"))
+        .collect();
+    let source = format!(
+        "<?php\nfunction a() {{ return b(); }}\nfunction b() {{ return z(); }}\n{filler}function z() {{ return new Found(); }}\nclass Found {{}}\nfunction y() {{ $v = a(); }}\n"
+    );
+    let files = [SourceFile {
+        path: "a.php".into(),
+        source: source.into(),
+    }];
+    let graph = code_atlas::plugins::registry()
+        .analyze(&files, &["php".into()], &[], &AnalysisOptions::default())
+        .unwrap();
+    let node = |id: &str| graph.nodes.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(node("function:a").metadata["inferred_return_type"], "Found");
+    assert_eq!(node("variable:function:y:$v").metadata["type"], "Found");
+}

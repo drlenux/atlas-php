@@ -1,4 +1,5 @@
 //! Yii2 `Event::on` / `$obj->on`, `off`, and `trigger` → handler calls.
+use super::graph_index::GraphIndex;
 use super::syntax::{self, Names};
 use crate::analyzer::{AnalysisOptions, SourceFile};
 use crate::domain::{Edge, GraphSnapshot, Node, SourceSpan};
@@ -19,7 +20,7 @@ struct Binding {
 
 pub(super) fn enrich_events(
     files: &[SourceFile],
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     options: &AnalysisOptions,
 ) -> Result<(), String> {
     options
@@ -75,10 +76,10 @@ pub(super) fn enrich_events(
                     .insert(handler.clone());
             }
             let edge_id = format!("edge:handles:{event_id}:{handler}:{}", binding.line);
-            if graph.edges.iter().any(|e| e.id == edge_id) {
+            if graph.has_edge(&edge_id) {
                 continue;
             }
-            graph.edges.push(Edge {
+            graph.push_edge(Edge {
                 id: edge_id,
                 kind: "handles".into(),
                 from: event_id.clone(),
@@ -113,10 +114,10 @@ pub(super) fn enrich_events(
                 "edge:unsubscribes:{}:{}:{}",
                 binding.owner, handler, binding.line
             );
-            if graph.edges.iter().any(|e| e.id == edge_id) {
+            if graph.has_edge(&edge_id) {
                 continue;
             }
-            graph.edges.push(Edge {
+            graph.push_edge(Edge {
                 id: edge_id,
                 kind: "unsubscribes".into(),
                 from: event_id.clone(),
@@ -140,21 +141,12 @@ pub(super) fn enrich_events(
 
     let is_trigger =
         |edge: &Edge| edge.kind == "calls" && edge.metadata["member_name"] == "trigger";
-    let mut trigger_edges: Vec<Edge> = graph
+    let trigger_edges: Vec<Edge> = graph
         .edges
         .iter()
         .filter(|edge| is_trigger(edge))
         .cloned()
         .collect();
-    if let Some(dir) = &graph.spill_dir {
-        crate::graph_spill::visit_edges(dir, |edge| {
-            options.check(0)?;
-            if is_trigger(&edge) {
-                trigger_edges.push(edge);
-            }
-            Ok(())
-        })?;
-    }
     let trigger_sites: Vec<(String, String, BTreeSet<String>, String, usize)> = trigger_edges
         .iter()
         .filter_map(|e| {
@@ -193,10 +185,10 @@ pub(super) fn enrich_events(
         let primary = primary_key(&keys);
         for handler in handlers {
             let edge_id = format!("edge:calls:event:{site_id}:{handler}");
-            if graph.edges.iter().any(|e| e.id == edge_id) {
+            if graph.has_edge(&edge_id) {
                 continue;
             }
-            graph.edges.push(Edge {
+            graph.push_edge(Edge {
                 id: edge_id,
                 kind: "calls".into(),
                 from: site_id.clone(),
@@ -226,16 +218,16 @@ pub(super) fn enrich_events(
 }
 
 fn ensure_event_node(
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     binding: &Binding,
     keys: &BTreeSet<String>,
     primary: &str,
 ) -> String {
     let event_id = format!("event:{}::{primary}", binding.owner);
-    if graph.nodes.iter().any(|n| n.id == event_id) {
+    if graph.has_node(&event_id) {
         return event_id;
     }
-    graph.nodes.push(Node {
+    graph.push_node(Node {
         id: event_id.clone(),
         kind: "event".into(),
         name: primary.to_owned(),
@@ -417,11 +409,11 @@ fn class_arg_from_trigger_expr(expr: &str, graph: &GraphSnapshot) -> Option<Stri
 }
 
 /// `call_site` → containing method/function → class (for `Event::trigger(static::class, …)`).
-fn enclosing_class(graph: &GraphSnapshot, site_id: &str) -> Option<String> {
+fn enclosing_class(graph: &GraphIndex<'_>, site_id: &str) -> Option<String> {
     let parent = graph.edges.iter().find_map(|e| {
         (e.kind == "contains" && e.to.as_deref() == Some(site_id)).then(|| e.from.clone())
     })?;
-    let parent_node = graph.nodes.iter().find(|n| n.id == parent)?;
+    let parent_node = graph.node(&parent)?;
     if parent_node.kind == "method" {
         let q = &parent_node.qualified_name;
         return q.rsplit_once("::").map(|(c, _)| c.to_owned());
@@ -430,7 +422,7 @@ fn enclosing_class(graph: &GraphSnapshot, site_id: &str) -> Option<String> {
     let grand = graph.edges.iter().find_map(|e| {
         (e.kind == "contains" && e.to.as_deref() == Some(parent.as_str())).then(|| e.from.clone())
     })?;
-    let grand_node = graph.nodes.iter().find(|n| n.id == grand)?;
+    let grand_node = graph.node(&grand)?;
     if grand_node.kind == "method" {
         return grand_node
             .qualified_name

@@ -1,3 +1,4 @@
+use crate::analyzer::incremental::{FEEDING_EDGE, LISTING};
 use crate::{
     domain::*,
     grep_search::{self, GrepPage, GrepRequest},
@@ -5,8 +6,9 @@ use crate::{
     project::SourceWalk,
     repository::Repository,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -124,6 +126,23 @@ impl AtlasService {
         self.progress.clone()
     }
 
+    /// Every published node and edge, for comparison with another graph.
+    pub fn nodes(&mut self) -> Result<Vec<Node>> {
+        self.repository.nodes()
+    }
+    pub fn edges(&mut self) -> Result<Vec<Edge>> {
+        self.repository.edges()
+    }
+    pub fn diagnostics(&mut self) -> Result<Vec<Diagnostic>> {
+        self.repository.diagnostics()
+    }
+    pub fn stored_node(&mut self, id: &str) -> Result<Option<Node>> {
+        self.repository.node(id)
+    }
+    pub fn stored_edge(&mut self, id: &str) -> Result<Option<Edge>> {
+        self.repository.edge(id)
+    }
+
     pub fn source_paths(&mut self) -> Result<Vec<String>> {
         self.repository.source_paths()
     }
@@ -137,7 +156,7 @@ impl AtlasService {
         self.repository.replace_source_files(files)
     }
 
-    /// Declaration nodes used to rebuild the incremental surface after a restart.
+    /// Declarations and shared objects used to rebuild the incremental baseline after a restart.
     pub fn declaration_nodes(&mut self) -> Result<Vec<Node>> {
         Ok(self
             .repository
@@ -155,8 +174,20 @@ impl AtlasService {
                         | "property"
                         | "constant"
                 ) && n.metadata["closure"] != true
+                    || crate::analyzer::shared::OBJECTS.contains(&n.kind.as_str())
             })
             .collect())
+    }
+
+    /// Edges that carry facts into another file (see `incremental::Baseline`).
+    pub fn feeding_edges(&mut self) -> Result<Vec<Edge>> {
+        let shared = crate::analyzer::shared::KINDS;
+        let mut edges = Vec::new();
+        for kind in shared.into_iter().chain([FEEDING_EDGE]) {
+            edges.extend(self.repository.edges_of_kind(kind)?);
+        }
+        edges.extend(self.repository.edges_marked(LISTING)?);
+        Ok(edges)
     }
 
     /// Live text search over the watched source tree (MCP `atlas_grep`).
@@ -1039,20 +1070,22 @@ impl AtlasService {
         }
         if want.members {
             let mut members = Vec::new();
-            for edge in edges
+            // Several templates may link one view.
+            let targets: BTreeSet<&str> = edges
                 .iter()
                 .filter(|e| e.kind == "contains" && e.from == id)
-            {
-                if let Some(member) = edge.to.as_deref().map(|to| self.repository.node(to)) {
-                    if let Some(member) = member?.filter(|m| {
-                        matches!(
-                            m.kind.as_str(),
-                            "method" | "function" | "property" | "constant" | "view"
-                        )
-                    }) {
-                        used_nodes.push(member.id.clone());
-                        members.push(member);
-                    }
+                .filter_map(|e| e.to.as_deref())
+                .collect();
+            for target in targets {
+                let member = self.repository.node(target)?.filter(|m| {
+                    matches!(
+                        m.kind.as_str(),
+                        "method" | "function" | "property" | "constant" | "view"
+                    )
+                });
+                if let Some(member) = member {
+                    used_nodes.push(member.id.clone());
+                    members.push(member);
                 }
             }
             members.sort_by(|a, b| {
@@ -2267,9 +2300,10 @@ impl Direction {
 
 /// Bulky analyzer metadata omitted from summary projections. Everything else,
 /// including agent and developer corrections, stays visible.
-const HEAVY_METADATA: [&str; 7] = [
+const HEAVY_METADATA: [&str; 8] = [
     "fingerprint",
     "returns",
+    crate::analyzer::incremental::INFERRED_RETURN,
     "imports",
     "assignments",
     "usages",
@@ -2606,13 +2640,101 @@ fn refresh_metadata(previous: &Value, next: &Value, trust: u8) -> Value {
 }
 
 /// Full project publishes load hundreds of thousands of previous nodes into RAM on
-/// top of the incoming snapshot and OOM under 2 GiB. Above this path count, drop
-/// analyzer-owned (`trust ≤ 1`) facts in SQL and only keep protected objects in RAM.
+/// top of the incoming snapshot and OOM under 2 GiB. From this path count on, storage
+/// compares analyzer-owned (`trust ≤ 1`) facts and only protected objects stay in RAM.
 const LEAN_PUBLISH_PATHS: usize = 256;
 /// Upsert chunk size while publishing — keeps a second full graph copy out of RAM.
 const WRITE_CHUNK: usize = 400;
 
-/// Stream a spilled full graph: clear trust≤1 in scope, upsert from JSONL, keep protected.
+/// Paths per request while looking for vanished facts — bounds the IDs held in RAM.
+const VANISHED_CHUNK: usize = 500;
+
+/// Analyzer-owned facts of `paths` that the new graph no longer contains.
+fn vanished(
+    paths: &BTreeSet<String>,
+    mut stored: impl FnMut(&BTreeSet<String>) -> Result<Vec<String>>,
+    kept: impl Fn(&str) -> bool,
+) -> Result<Vec<String>> {
+    let paths: Vec<&String> = paths.iter().collect();
+    let mut ids = Vec::new();
+    for chunk in paths.chunks(VANISHED_CHUNK) {
+        let chunk = chunk.iter().map(|path| (*path).clone()).collect();
+        ids.extend(stored(&chunk)?.into_iter().filter(|id| !kept(id)));
+    }
+    Ok(ids)
+}
+
+/// Facts of a deleted file go first, so a protected edge into it cannot keep a target
+/// whose source no longer exists (TRUST-05). Returns deleted nodes and edges.
+fn delete_removed_files(
+    r: &mut dyn Repository,
+    removed: &BTreeSet<String>,
+    incoming_node: impl Fn(&str) -> bool,
+) -> Result<(usize, usize)> {
+    // An edge that moved to another file is written again from the new graph.
+    let edges = vanished(removed, |paths| r.analyzer_edge_ids(paths), |_| false)?;
+    let nodes = vanished(removed, |paths| r.analyzer_node_ids(paths), incoming_node)?;
+    r.delete_edges(&edges)?;
+    r.delete_nodes(&nodes)?;
+    Ok((nodes.len(), edges.len()))
+}
+
+/// Nodes to delete once edges are written. A node that holds a protected edge stays with
+/// a diagnostic: its source file exists, so deletion is not proven.
+fn vanished_nodes(
+    r: &mut dyn Repository,
+    paths: &BTreeSet<String>,
+    kept: impl Fn(&str) -> bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<BTreeSet<String>> {
+    let mut nodes: BTreeSet<String> = vanished(paths, |paths| r.analyzer_node_ids(paths), kept)?
+        .into_iter()
+        .collect();
+    if nodes.is_empty() {
+        return Ok(nodes);
+    }
+    for edge in r.protected_edges_for_paths(&BTreeSet::new(), &nodes)? {
+        for id in std::iter::once(&edge.from).chain(edge.to.iter()) {
+            if !nodes.remove(id) {
+                continue;
+            }
+            if let Some(node) = r.node(id)? {
+                diagnostics.push(Diagnostic {
+                    path: node.span.path,
+                    line: node.span.start_line,
+                    code: "identity_ambiguous".into(),
+                    message: format!(
+                        "Node {id} retained: protected edge {} refers to it, but the new graph does not contain it",
+                        edge.id
+                    ),
+                });
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+/// The last line of every ID in a spilled file. Flow chunks reach the disk before
+/// enrichment completes the same object, and only its last version is the graph.
+fn last_versions(path: &Path) -> Result<HashMap<String, usize>> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+    }
+    let file = File::open(path).map_err(|e| AtlasError::storage(e.to_string()))?;
+    let mut last = HashMap::new();
+    for (position, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| AtlasError::storage(e.to_string()))?;
+        if !line.is_empty() {
+            let row: Row =
+                serde_json::from_str(&line).map_err(|e| AtlasError::invalid(e.to_string()))?;
+            last.insert(row.id, position);
+        }
+    }
+    Ok(last)
+}
+
+/// Stream a spilled full graph: write what differs, delete what vanished, keep protected.
 fn apply_spilled_snapshot(
     r: &mut dyn Repository,
     dir: &Path,
@@ -2621,15 +2743,10 @@ fn apply_spilled_snapshot(
     removed_paths: Vec<String>,
     progress: &IndexingProgress,
 ) -> Result<IndexReport> {
-    let scopes: BTreeSet<String> = indexed_paths.into_iter().chain(removed_paths).collect();
+    let removed: BTreeSet<String> = removed_paths.into_iter().collect();
+    let scopes: BTreeSet<String> = indexed_paths.into_iter().chain(removed.clone()).collect();
     progress.set_files_total(scopes.len());
-    progress.phase(
-        "publishing",
-        "clear_analyzer_previous",
-        Some(scopes.len()),
-        "files",
-    );
-    let (cleared_nodes, cleared_edges) = r.clear_analyzer_facts_for_paths(&scopes)?;
+    progress.phase("publishing", "load_protected", Some(scopes.len()), "files");
     let protected_nodes = r.protected_nodes_for_paths(&scopes)?;
     let protected: BTreeMap<String, Node> = protected_nodes
         .into_iter()
@@ -2637,9 +2754,9 @@ fn apply_spilled_snapshot(
         .collect();
     progress.advance(scopes.len(), None);
 
-    let node_file =
-        File::open(dir.join("nodes.jsonl")).map_err(|e| AtlasError::storage(e.to_string()))?;
-    let mut retained: BTreeSet<String> = protected.keys().cloned().collect();
+    let node_path = dir.join("nodes.jsonl");
+    let last_nodes = last_versions(&node_path)?;
+    let node_file = File::open(&node_path).map_err(|e| AtlasError::storage(e.to_string()))?;
     let mut node_batch = Vec::with_capacity(WRITE_CHUNK);
     progress.phase("publishing", "write_nodes", None, "items");
     for (position, line) in BufReader::new(node_file).lines().enumerate() {
@@ -2655,19 +2772,19 @@ fn apply_spilled_snapshot(
                 node.id, node.span.path
             )));
         }
+        if last_nodes.get(&node.id) != Some(&position) {
+            continue;
+        }
         if let Some(old) = protected.get(&node.id) {
             node.metadata = refresh_metadata(&old.metadata, &node.metadata, old.trust);
             node.trust = old.trust;
-            node.revision = old.revision + 1;
         } else {
             node.trust = 1;
-            node.revision = 1;
         }
-        retained.insert(node.id.clone());
         let path = node.span.path.clone();
         node_batch.push(node);
         if node_batch.len() >= WRITE_CHUNK {
-            r.put_nodes(&node_batch)?;
+            r.sync_nodes(&node_batch)?;
             node_batch.clear();
         }
         if position % 2048 == 0 {
@@ -2675,15 +2792,25 @@ fn apply_spilled_snapshot(
         }
     }
     if !node_batch.is_empty() {
-        r.put_nodes(&node_batch)?;
+        r.sync_nodes(&node_batch)?;
     }
     drop(node_batch);
-    drop(protected);
+    let kept_node = |id: &str| last_nodes.contains_key(id) || protected.contains_key(id);
+    progress.phase("publishing", "find_vanished", Some(scopes.len()), "files");
+    let (removed_nodes, removed_edges) = delete_removed_files(r, &removed, kept_node)?;
+    let vanished_nodes = vanished_nodes(r, &scopes, kept_node, &mut diagnostics)?;
+    let protected_edges: BTreeMap<String, Edge> = r
+        .protected_edges_for_paths(&scopes, &BTreeSet::new())?
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect();
 
-    let edge_file =
-        File::open(dir.join("edges.jsonl")).map_err(|e| AtlasError::storage(e.to_string()))?;
-    let mut written_edges = 0usize;
-    let mut available = retained.clone();
+    let edge_path = dir.join("edges.jsonl");
+    let last_edges = last_versions(&edge_path)?;
+    let edge_file = File::open(&edge_path).map_err(|e| AtlasError::storage(e.to_string()))?;
+    let mut dangling: HashSet<String> = HashSet::new();
+    // Stored nodes outside the published graph, such as those of a file that failed to parse.
+    let mut outside: BTreeSet<String> = BTreeSet::new();
     let mut edge_batch = Vec::with_capacity(WRITE_CHUNK);
     progress.phase("publishing", "write_edges", None, "items");
     for (position, line) in BufReader::new(edge_file).lines().enumerate() {
@@ -2696,24 +2823,27 @@ fn apply_spilled_snapshot(
         if !edge.metadata.is_object() {
             return Err(AtlasError::invalid("edge metadata must be an object"));
         }
-        if !available.contains(&edge.from)
-            || edge.to.as_ref().is_some_and(|id| !available.contains(id))
-        {
-            let mut missing = BTreeSet::new();
-            if !available.contains(&edge.from) {
-                missing.insert(edge.from.clone());
-            }
-            if let Some(to) = &edge.to {
-                if !available.contains(to) {
-                    missing.insert(to.clone());
-                }
-            }
-            available.extend(r.existing_node_ids(&missing)?);
+        if last_edges.get(&edge.id) != Some(&position) {
+            continue;
         }
-        if let Some(unknown) = std::iter::once(&edge.from)
+        if let Some(old) = protected_edges.get(&edge.id) {
+            edge.metadata = refresh_metadata(&old.metadata, &edge.metadata, old.trust);
+            edge.to = old.to.clone();
+            edge.trust = old.trust;
+        } else {
+            edge.trust = 1;
+        }
+        let missing: BTreeSet<String> = std::iter::once(&edge.from)
             .chain(edge.to.iter())
-            .find(|id| !available.contains(*id))
-        {
+            .filter(|id| !kept_node(id) && !outside.contains(*id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let stored = r.existing_node_ids(&missing)?;
+            outside.extend(stored.into_iter().filter(|id| !vanished_nodes.contains(id)));
+        }
+        if let Some(unknown) = missing.iter().find(|id| !outside.contains(*id)) {
+            dangling.insert(edge.id.clone());
             // Cross-path framework edges (e.g. provides → view $var) can outlive a
             // discarded view-path node; skip instead of aborting the whole publish.
             diagnostics.push(Diagnostic {
@@ -2727,13 +2857,10 @@ fn apply_spilled_snapshot(
             });
             continue;
         }
-        edge.trust = 1;
-        edge.revision = 1;
         let path = edge.span.path.clone();
         edge_batch.push(edge);
         if edge_batch.len() >= WRITE_CHUNK {
-            written_edges += edge_batch.len();
-            r.put_edges(&edge_batch)?;
+            r.sync_edges(&edge_batch)?;
             edge_batch.clear();
         }
         if position % 2048 == 0 {
@@ -2741,13 +2868,24 @@ fn apply_spilled_snapshot(
         }
     }
     if !edge_batch.is_empty() {
-        written_edges += edge_batch.len();
-        r.put_edges(&edge_batch)?;
+        r.sync_edges(&edge_batch)?;
     }
     drop(edge_batch);
 
     progress.phase("publishing", "cleanup", Some(1), "items");
+    let vanished_edges = vanished(
+        &scopes,
+        |paths| r.analyzer_edge_ids(paths),
+        |id| last_edges.contains_key(id) && !dangling.contains(id),
+    )?;
+    r.delete_edges(&vanished_edges)?;
+    r.delete_nodes(&vanished_nodes.iter().cloned().collect::<Vec<_>>())?;
     progress.advance(1, None);
+    let only_protected = |id: &&String| !last_nodes.contains_key(*id);
+    let nodes = last_nodes.len() + protected.keys().filter(only_protected).count();
+    let only_protected = |id: &&String| !last_edges.contains_key(*id);
+    let edges =
+        last_edges.len() - dangling.len() + protected_edges.keys().filter(only_protected).count();
     let reported: BTreeSet<&str> = diagnostics.iter().map(|d| d.path.as_str()).collect();
     let mut kept: Vec<_> = r
         .diagnostics()?
@@ -2758,10 +2896,10 @@ fn apply_spilled_snapshot(
     kept.extend(diagnostics);
     r.set_diagnostics(&kept)?;
     Ok(IndexReport {
-        nodes: retained.len(),
-        edges: written_edges,
-        deleted_nodes: cleared_nodes,
-        deleted_edges: cleared_edges,
+        nodes,
+        edges,
+        deleted_nodes: removed_nodes + vanished_nodes.len(),
+        deleted_edges: removed_edges + vanished_edges.len(),
         diagnostics: diag_count,
     })
 }
@@ -2773,18 +2911,18 @@ fn apply_snapshot(
     removed_paths: Vec<String>,
     progress: &IndexingProgress,
 ) -> Result<IndexReport> {
-    let scopes: BTreeSet<String> = indexed_paths.into_iter().chain(removed_paths).collect();
+    let removed_files: BTreeSet<String> = removed_paths.into_iter().collect();
+    let scopes: BTreeSet<String> = indexed_paths
+        .into_iter()
+        .chain(removed_files.clone())
+        .collect();
     progress.set_files_total(scopes.len());
     progress.phase("publishing", "load_previous", Some(scopes.len()), "files");
     let lean = scopes.len() >= LEAN_PUBLISH_PATHS;
     let (old_nodes, old_edges, lean_deleted_nodes, lean_deleted_edges) = if lean {
-        progress.phase(
-            "publishing",
-            "clear_analyzer_previous",
-            Some(scopes.len()),
-            "files",
-        );
-        let (cleared_nodes, cleared_edges) = r.clear_analyzer_facts_for_paths(&scopes)?;
+        let incoming: BTreeSet<&str> = snapshot.nodes.iter().map(|n| n.id.as_str()).collect();
+        let (removed_nodes, removed_edges) =
+            delete_removed_files(r, &removed_files, |id| incoming.contains(id))?;
         let protected_nodes = r.protected_nodes_for_paths(&scopes)?;
         let protected_ids: BTreeSet<_> = protected_nodes.iter().map(|n| n.id.clone()).collect();
         let protected_edges = r.protected_edges_for_paths(&scopes, &protected_ids)?;
@@ -2796,7 +2934,7 @@ fn apply_snapshot(
             .into_iter()
             .map(|e| (e.id.clone(), e))
             .collect();
-        (old_nodes, old_edges, cleared_nodes, cleared_edges)
+        (old_nodes, old_edges, removed_nodes, removed_edges)
     } else {
         let old_nodes: BTreeMap<String, Node> = r
             .nodes_for_paths(&scopes)?
@@ -3045,6 +3183,21 @@ fn apply_snapshot(
     drop(old_by_semantic);
     drop(old_by_fingerprint);
     drop(protected_ids);
+    // A wide scope has no previous facts in RAM, so storage does the comparison.
+    let store_nodes = |r: &mut dyn Repository, nodes: &[Node]| {
+        if lean {
+            r.sync_nodes(nodes).map(|_| ())
+        } else {
+            r.put_nodes(nodes)
+        }
+    };
+    let store_edges = |r: &mut dyn Repository, edges: &[Edge]| {
+        if lean {
+            r.sync_edges(edges).map(|_| ())
+        } else {
+            r.put_edges(edges)
+        }
+    };
     // Stream writes: never hold a second full copy of every prepared node.
     let mut write_batch = Vec::with_capacity(WRITE_CHUNK);
     for (position, mut n) in snapshot.nodes.into_iter().enumerate() {
@@ -3077,7 +3230,7 @@ fn apply_snapshot(
         let path = n.span.path.clone();
         write_batch.push(n);
         if write_batch.len() >= WRITE_CHUNK {
-            r.put_nodes(&write_batch)?;
+            store_nodes(r, &write_batch)?;
             write_batch.clear();
         }
         if position % 1024 == 0 || position + 1 == node_total {
@@ -3085,10 +3238,19 @@ fn apply_snapshot(
         }
     }
     if !write_batch.is_empty() {
-        r.put_nodes(&write_batch)?;
-        write_batch.clear();
+        store_nodes(r, &write_batch)?;
     }
     drop(write_batch);
+    let vanished_nodes = if lean {
+        vanished_nodes(
+            r,
+            &scopes,
+            |id| retained.contains(id),
+            &mut snapshot.diagnostics,
+        )?
+    } else {
+        BTreeSet::new()
+    };
     // These are exactly the nodes visible in this transaction: the previous graph
     // plus successfully written nodes. Deletions happen after edge reconciliation.
     let mut available_nodes: BTreeSet<_> =
@@ -3117,7 +3279,8 @@ fn apply_snapshot(
         .filter(|id| !available_nodes.contains(*id))
         .cloned()
         .collect();
-    available_nodes.extend(r.existing_node_ids(&outside)?);
+    let stored = r.existing_node_ids(&outside)?;
+    available_nodes.extend(stored.into_iter().filter(|id| !vanished_nodes.contains(id)));
     for (position, edge) in remapped.into_iter().enumerate() {
         if let Some(unknown) = std::iter::once(&edge.from)
             .chain(edge.to.iter())
@@ -3274,7 +3437,7 @@ fn apply_snapshot(
         kept_edges.insert(edge.id.clone());
         edge_batch.push(edge);
         if edge_batch.len() >= WRITE_CHUNK {
-            r.put_edges(&edge_batch)?;
+            store_edges(r, &edge_batch)?;
             edge_batch.clear();
         }
         if position % 1024 == 0 || position + 1 == edge_total {
@@ -3284,7 +3447,7 @@ fn apply_snapshot(
     drop(edge_remap);
     drop(skipped_edges);
     if !edge_batch.is_empty() {
-        r.put_edges(&edge_batch)?;
+        store_edges(r, &edge_batch)?;
     }
     drop(edge_batch);
     let deleted_nodes: Vec<_> = old_nodes
@@ -3318,6 +3481,17 @@ fn apply_snapshot(
     let cleanup_total = deleted_nodes.len() + deleted_edges.len();
     progress.phase("publishing", "cleanup", Some(cleanup_total.max(1)), "items");
     progress.advance(0, None);
+    let vanished_edges = if lean {
+        vanished(
+            &scopes,
+            |paths| r.analyzer_edge_ids(paths),
+            |id| kept_edges.contains(id),
+        )?
+    } else {
+        Vec::new()
+    };
+    r.delete_edges(&vanished_edges)?;
+    r.delete_nodes(&vanished_nodes.iter().cloned().collect::<Vec<_>>())?;
     r.delete_edges(&deleted_edges)?;
     progress.advance(deleted_edges.len().max(1).min(cleanup_total.max(1)), None);
     r.delete_nodes(&deleted_nodes)?;
@@ -3349,8 +3523,8 @@ fn apply_snapshot(
     Ok(IndexReport {
         nodes: retained.len(),
         edges: kept_edges.len(),
-        deleted_nodes: deleted_nodes.len() + lean_deleted_nodes,
-        deleted_edges: deleted_edges.len() + lean_deleted_edges,
+        deleted_nodes: deleted_nodes.len() + vanished_nodes.len() + lean_deleted_nodes,
+        deleted_edges: deleted_edges.len() + vanished_edges.len() + lean_deleted_edges,
         diagnostics: diagnostics.len(),
     })
 }

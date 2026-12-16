@@ -121,6 +121,9 @@ fn scope(
 ) -> Option<BTreeSet<String>> {
     let files = files();
     incremental_scope(&ScopeInput {
+        feeders: &Default::default(),
+        stale: &Default::default(),
+        listings: &Default::default(),
         changed: &set(changed),
         removed: &set(removed),
         previous: &declaration_surface(previous),
@@ -182,6 +185,9 @@ fn too_wide_a_scope_falls_back_to_a_full_rebuild() {
         .map(|i| file(&format!("f{i}.php"), "<?php $a->freshMethod();"))
         .collect();
     let result = incremental_scope(&ScopeInput {
+        feeders: &Default::default(),
+        stale: &Default::default(),
+        listings: &Default::default(),
         changed: &set(&["base.php"]),
         removed: &BTreeSet::new(),
         previous: &declaration_surface(&base_nodes()),

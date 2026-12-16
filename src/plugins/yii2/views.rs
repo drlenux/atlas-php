@@ -1,4 +1,5 @@
 //! Yii2 `$this->render` / `renderPartial` / `renderAjax` / `renderFile` → view files + params.
+use super::graph_index::GraphIndex;
 use crate::analyzer::{AnalysisOptions, SourceFile};
 use crate::domain::{Edge, GraphSnapshot, Node, SourceSpan};
 use serde_json::{json, Value};
@@ -6,9 +7,45 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RENDER_METHODS: &[&str] = &["render", "renderpartial", "renderajax", "renderfile"];
 
+pub(super) fn is_render_method(member: &str) -> bool {
+    RENDER_METHODS
+        .iter()
+        .any(|m| member.eq_ignore_ascii_case(m))
+}
+
+/// Files that may render one of `views`: they mention rendering (or a layout) and quote
+/// the name of the view, alone or at the end of a path.
+pub(super) fn files_naming(files: &[SourceFile], views: &BTreeSet<String>) -> BTreeSet<String> {
+    let names: BTreeSet<&str> = views
+        .iter()
+        .filter(|path| path.contains("/views/") || path.contains("/themes/"))
+        .filter_map(|path| path.rsplit('/').next()?.strip_suffix(".php"))
+        .collect();
+    if names.is_empty() {
+        return BTreeSet::new();
+    }
+    let quoted = |source: &str, name: &str| {
+        source.match_indices(name).any(|(at, _)| {
+            let after = &source[at + name.len()..];
+            source[..at].ends_with(['\'', '"', '/'])
+                && after
+                    .strip_prefix(".php")
+                    .unwrap_or(after)
+                    .starts_with(['\'', '"'])
+        })
+    };
+    let renders = |file: &&SourceFile| {
+        let source = file.source.as_ref();
+        (source.contains("render") || source.contains("layout"))
+            && names.iter().any(|name| quoted(source, name))
+    };
+    let found = files.iter().filter(renders);
+    found.map(|file| file.path.clone()).collect()
+}
+
 pub(super) fn enrich_views(
     files: &[SourceFile],
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     options: &AnalysisOptions,
 ) -> Result<(), String> {
     options
@@ -32,12 +69,7 @@ pub(super) fn enrich_views(
         .edges
         .iter()
         .filter(|e| e.kind == "calls")
-        .filter(|e| {
-            let member = e.metadata["member_name"].as_str().unwrap_or("");
-            RENDER_METHODS
-                .iter()
-                .any(|m| member.eq_ignore_ascii_case(m))
-        })
+        .filter(|e| is_render_method(e.metadata["member_name"].as_str().unwrap_or("")))
         .map(|e| e.span.path.clone())
         .collect();
     renders.extend(
@@ -55,10 +87,7 @@ pub(super) fn enrich_views(
     for edge in graph.edges.iter().filter(|e| e.kind == "calls") {
         options.check(graph.nodes.len() + graph.edges.len())?;
         let member = edge.metadata["member_name"].as_str().unwrap_or("");
-        if !RENDER_METHODS
-            .iter()
-            .any(|m| member.eq_ignore_ascii_case(m))
-        {
+        if !is_render_method(member) {
             continue;
         }
         let Some(view_arg) = edge.metadata["arguments"]
@@ -99,6 +128,7 @@ pub(super) fn enrich_views(
         });
     }
 
+    let mut sites = ViewSites::new(graph, renders.iter().flat_map(|fact| &fact.candidates));
     for fact in &renders {
         options.check(graph.nodes.len() + graph.edges.len())?;
         // Token-scan facts use `from: view:{path}`; ensure that source node exists
@@ -119,13 +149,14 @@ pub(super) fn enrich_views(
             let publish_view = can_publish_view_path(options, view_path);
             if publish_view {
                 ensure_view_node(graph, view_path);
-                if let Some(controller) = &fact.controller {
-                    ensure_view_owned(graph, fact, view_path, controller);
-                }
+            }
+            // Belongs to the rendering file, like `renders`: the view may be stored already.
+            if let Some(controller) = &fact.controller {
+                ensure_view_owned(graph, fact, view_path, controller);
             }
             let edge_id = format!("edge:renders:{}:{view_id}:{}", fact.call_id, fact.line);
-            if !graph.edges.iter().any(|e| e.id == edge_id) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&edge_id) {
+                graph.push_edge(Edge {
                     id: edge_id,
                     kind: "renders".into(),
                     from: fact.from.clone(),
@@ -149,7 +180,7 @@ pub(super) fn enrich_views(
             }
             // Always emit provides (controller path). Create view-path variables only
             // when the view is in publish scope — otherwise DB must already hold them.
-            inject_view_params(graph, view_path, &view_id, &fact.params, fact, publish_view);
+            inject_view_params(graph, &mut sites, view_path, &view_id, fact, publish_view);
         }
     }
     // `$this->layout = 'main'` / writes to layout → layouts/<name>.php owned by controller.
@@ -159,25 +190,22 @@ pub(super) fn enrich_views(
     Ok(())
 }
 
-fn propagate_view_ownership(graph: &mut GraphSnapshot) {
+fn propagate_view_ownership(graph: &mut GraphIndex<'_>) {
     let mut pending: Vec<(String, String, String, usize, String)> = Vec::new();
     for edge in graph.edges.iter().filter(|e| e.kind == "renders") {
         let Some(view_id) = edge.to.clone() else {
             continue;
         };
-        let owned = graph.edges.iter().any(|e| {
-            e.kind == "contains"
-                && e.to.as_deref() == Some(view_id.as_str())
-                && e.from.starts_with("class:")
-        });
-        if owned {
-            continue;
-        }
         let Some(controller) = controller_owning_view_file(graph, &edge.span.path) else {
             continue;
         };
+        let class_id = format!("class:{controller}");
+        // Rendered by the controller itself: that link is enough.
+        if graph.has_edge(&format!("edge:contains:{class_id}:{view_id}")) {
+            continue;
+        }
         pending.push((
-            format!("class:{controller}"),
+            class_id,
             view_id,
             edge.span.path.clone(),
             edge.span.start_line,
@@ -185,14 +213,14 @@ fn propagate_view_ownership(graph: &mut GraphSnapshot) {
         ));
     }
     for (class_id, view_id, path, line, controller) in pending {
-        if !graph.nodes.iter().any(|n| n.id == class_id) {
+        if !graph.has_node(&class_id) {
             continue;
         }
-        let owns_id = format!("edge:contains:{class_id}:{view_id}");
-        if graph.edges.iter().any(|e| e.id == owns_id) {
+        let owns_id = ownership_id(graph, &class_id, &view_id, &path);
+        if graph.has_edge(&owns_id) {
             continue;
         }
-        graph.edges.push(Edge {
+        graph.push_edge(Edge {
             id: owns_id,
             kind: "contains".into(),
             from: class_id,
@@ -214,12 +242,12 @@ fn propagate_view_ownership(graph: &mut GraphSnapshot) {
     }
 }
 
-fn ensure_view_node(graph: &mut GraphSnapshot, view_path: &str) {
+fn ensure_view_node(graph: &mut GraphIndex<'_>, view_path: &str) {
     let view_id = format!("view:{view_path}");
-    if graph.nodes.iter().any(|n| n.id == view_id) {
+    if graph.has_node(&view_id) {
         return;
     }
-    graph.nodes.push(Node {
+    graph.push_node(Node {
         id: view_id,
         kind: "view".into(),
         name: view_path.rsplit('/').next().unwrap_or(view_path).to_owned(),
@@ -239,22 +267,32 @@ fn ensure_view_node(graph: &mut GraphSnapshot, view_path: &str) {
     });
 }
 
+/// Every file that proves the ownership has its own link: an edit of one file must not
+/// take away what another one states.
+fn ownership_id(graph: &GraphIndex<'_>, class_id: &str, view_id: &str, path: &str) -> String {
+    let id = format!("edge:contains:{class_id}:{view_id}");
+    match graph.node(class_id) {
+        Some(class) if class.span.path != path => format!("{id}:{path}"),
+        _ => id,
+    }
+}
+
 fn ensure_view_owned(
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     fact: &RenderFact,
     view_path: &str,
     controller: &str,
 ) {
     let class_id = format!("class:{controller}");
-    if !graph.nodes.iter().any(|n| n.id == class_id) {
+    if !graph.has_node(&class_id) {
         return;
     }
     let view_id = format!("view:{view_path}");
-    let owns_id = format!("edge:contains:{class_id}:{view_id}");
-    if graph.edges.iter().any(|e| e.id == owns_id) {
+    let owns_id = ownership_id(graph, &class_id, &view_id, &fact.path);
+    if graph.has_edge(&owns_id) {
         return;
     }
-    graph.edges.push(Edge {
+    graph.push_edge(Edge {
         id: owns_id,
         kind: "contains".into(),
         from: class_id,
@@ -298,7 +336,9 @@ fn scan_view_source_renders(
             let file = &files[position];
             options.progress.work_started(&file.path);
             let outcome = (|| {
-                if !(file.path.contains("/views/") || file.path.contains("/themes/")) {
+                if !(file.path.contains("/views/") || file.path.contains("/themes/"))
+                    || !can_publish_view_path(options, &file.path)
+                {
                     return Ok(Vec::new());
                 }
                 options.check(0)?;
@@ -435,7 +475,7 @@ fn controller_owning_view_file(graph: &GraphSnapshot, path: &str) -> Option<Stri
 }
 
 fn link_layout_views(
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     files: &BTreeSet<String>,
     controller_paths: &BTreeMap<String, String>,
 ) {
@@ -501,8 +541,8 @@ fn link_layout_views(
         }
         for view_path in candidates {
             let view_id = format!("view:{view_path}");
-            if !graph.nodes.iter().any(|n| n.id == view_id) {
-                graph.nodes.push(Node {
+            if !graph.has_node(&view_id) {
+                graph.push_node(Node {
                     id: view_id.clone(),
                     kind: "view".into(),
                     name: view_path
@@ -528,10 +568,8 @@ fn link_layout_views(
             }
             let class_id = format!("class:{}", fact.controller);
             let owns_id = format!("edge:contains:{class_id}:{view_id}");
-            if graph.nodes.iter().any(|n| n.id == class_id)
-                && !graph.edges.iter().any(|e| e.id == owns_id)
-            {
-                graph.edges.push(Edge {
+            if graph.has_node(&class_id) && !graph.has_edge(&owns_id) {
+                graph.push_edge(Edge {
                     id: owns_id,
                     kind: "contains".into(),
                     from: class_id,
@@ -552,8 +590,8 @@ fn link_layout_views(
                 });
             }
             let edge_id = format!("edge:renders:{}:{view_id}:{}", fact.edge_id, fact.line);
-            if !graph.edges.iter().any(|e| e.id == edge_id) {
-                graph.edges.push(Edge {
+            if !graph.has_edge(&edge_id) {
+                graph.push_edge(Edge {
                     id: edge_id,
                     kind: "renders".into(),
                     from: fact.from.clone(),
@@ -689,14 +727,14 @@ fn string_literal_at_start(s: &str) -> Option<String> {
     None
 }
 
-fn enclosing_controller(graph: &GraphSnapshot, site_id: &str) -> Option<String> {
+fn enclosing_controller(graph: &GraphIndex<'_>, site_id: &str) -> Option<String> {
     let mut current = site_id.to_owned();
     for _ in 0..4 {
         let parent = graph.edges.iter().find_map(|e| {
             (e.kind == "contains" && e.to.as_deref() == Some(current.as_str()))
                 .then(|| e.from.clone())
         })?;
-        let node = graph.nodes.iter().find(|n| n.id == parent)?;
+        let node = graph.node(&parent)?;
         if node.kind == "method" {
             let class = node.qualified_name.rsplit_once("::")?.0;
             if class.ends_with("Controller") {
@@ -762,12 +800,7 @@ fn resolve_view_paths(
     // View::render from inside a view file — same directory / relative
     if call_path.contains("/views/") || call_path.contains("/themes/") {
         if let Some(dir) = call_path.rsplit_once('/').map(|(d, _)| d) {
-            let path = if view.contains('/') {
-                format!("{dir}/../{view}.php") // rare; normalize below
-            } else {
-                format!("{dir}/{view}.php")
-            };
-            push_existing(&mut out, &normalize_path(&path), files);
+            push_existing(&mut out, &format!("{dir}/{view}.php"), files);
         }
     }
     out.sort();
@@ -932,19 +965,52 @@ fn can_publish_view_path(options: &AnalysisOptions, view_path: &str) -> bool {
     }
 }
 
+/// Positions of the edges and variables inside rendered views: params are matched against
+/// the view they reach, not against the whole graph.
+struct ViewSites {
+    by_path: BTreeMap<String, PathSites>,
+}
+#[derive(Default)]
+struct PathSites {
+    edges: Vec<usize>,
+    variables: Vec<usize>,
+}
+impl ViewSites {
+    fn new<'a>(graph: &GraphIndex<'_>, views: impl Iterator<Item = &'a String>) -> Self {
+        let mut by_path: BTreeMap<String, PathSites> = views
+            .map(|path| (path.clone(), PathSites::default()))
+            .collect();
+        for (at, edge) in graph.edges.iter().enumerate() {
+            if let Some(sites) = by_path.get_mut(&edge.span.path) {
+                sites.edges.push(at);
+            }
+        }
+        for (at, node) in graph.nodes.iter().enumerate() {
+            if node.kind == "variable" {
+                if let Some(sites) = by_path.get_mut(&node.span.path) {
+                    sites.variables.push(at);
+                }
+            }
+        }
+        Self { by_path }
+    }
+}
+
 /// Params become typed view variables + annotate matching read_sites in the view file.
 fn inject_view_params(
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
+    sites: &mut ViewSites,
     view_path: &str,
     view_id: &str,
-    params: &[Param],
     fact: &RenderFact,
     publish_view_nodes: bool,
 ) {
-    for param in params {
+    let sites = sites.by_path.entry(view_path.to_owned()).or_default();
+    for param in &fact.params {
         let var_id = format!("variable:{view_id}:${}", param.name);
-        if publish_view_nodes && !graph.nodes.iter().any(|n| n.id == var_id) {
-            graph.nodes.push(Node {
+        if publish_view_nodes && !graph.has_node(&var_id) {
+            sites.variables.push(graph.nodes.len());
+            graph.push_node(Node {
                 id: var_id.clone(),
                 kind: "variable".into(),
                 name: format!("${}", param.name),
@@ -964,7 +1030,7 @@ fn inject_view_params(
                 trust: 1,
                 revision: 0,
             });
-            graph.edges.push(Edge {
+            graph.push_edge(Edge {
                 id: format!("edge:contains:{view_id}:{var_id}"),
                 kind: "contains".into(),
                 from: view_id.to_owned(),
@@ -980,8 +1046,8 @@ fn inject_view_params(
             });
         }
         let provide_id = format!("edge:provides:{}:{var_id}:{}", fact.call_id, fact.line);
-        if !graph.edges.iter().any(|e| e.id == provide_id) {
-            graph.edges.push(Edge {
+        if !graph.has_edge(&provide_id) {
+            graph.push_edge(Edge {
                 id: provide_id,
                 kind: "provides".into(),
                 from: fact.from.clone(),
@@ -1005,12 +1071,10 @@ fn inject_view_params(
             continue;
         }
         // Annotate existing occurrence sites in the view that mention $name.
-        for edge in graph.edges.iter_mut() {
-            if edge.span.path != view_path {
-                continue;
-            }
-            let member = edge.metadata["member_name"].as_str().unwrap_or("");
-            let expr = edge.metadata["expression"].as_str().unwrap_or("");
+        for &at in &sites.edges {
+            let metadata = graph.edge_metadata_mut(at);
+            let member = metadata["member_name"].as_str().unwrap_or("");
+            let expr = metadata["expression"].as_str().unwrap_or("");
             let is_var = member == param.name
                 || expr == format!("${}", param.name)
                 || expr.starts_with(&format!("${}->", param.name))
@@ -1018,29 +1082,28 @@ fn inject_view_params(
             if !is_var {
                 continue;
             }
-            if edge.metadata["receiver_class"]
+            if metadata["receiver_class"]
                 .as_str()
                 .is_none_or(|c| c.is_empty() || c == "unknown" || c == "mixed")
                 && param.type_name != "unknown"
                 && !param.type_name.is_empty()
             {
-                edge.metadata["receiver_class"] = json!(param.type_name);
-                edge.metadata["type_source"] = json!("framework");
-                edge.metadata["framework"] = json!("yii2");
-                edge.metadata["framework_evidence"] = json!("render_param");
+                metadata["receiver_class"] = json!(param.type_name);
+                metadata["type_source"] = json!("framework");
+                metadata["framework"] = json!("yii2");
+                metadata["framework_evidence"] = json!("render_param");
             }
         }
-        for node in graph.nodes.iter_mut() {
-            if node.span.path != view_path {
-                continue;
-            }
-            if node.kind == "variable" && node.name == format!("${}", param.name) {
-                let ty = node.metadata["type"].as_str().unwrap_or("unknown");
+        let name = format!("${}", param.name);
+        for &at in &sites.variables {
+            if graph.nodes[at].name == name {
+                let metadata = graph.node_metadata_mut(at);
+                let ty = metadata["type"].as_str().unwrap_or("unknown");
                 if ty == "unknown" || ty.is_empty() || ty == "mixed" {
-                    node.metadata["type"] = json!(param.type_name);
-                    node.metadata["type_source"] = json!("framework");
-                    node.metadata["framework"] = json!("yii2");
-                    node.metadata["framework_evidence"] = json!("render_param");
+                    metadata["type"] = json!(param.type_name);
+                    metadata["type_source"] = json!("framework");
+                    metadata["framework"] = json!("yii2");
+                    metadata["framework_evidence"] = json!("render_param");
                 }
             }
         }

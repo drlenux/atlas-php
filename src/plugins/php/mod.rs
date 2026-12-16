@@ -1,14 +1,18 @@
 //! Native, bounded PHP structural analysis. Source is data, never executable input.
 mod builtins;
+mod comments;
 pub mod doc;
 mod expression;
 mod flow;
+mod occurrences;
 mod syntax;
 pub mod tokens;
 use crate::{
     analyzer::{incremental, AnalysisOptions, LanguagePlugin, MemberSource, SourceFile},
     domain::{Diagnostic, Edge, GraphSnapshot, Node},
 };
+use comments::CommentOwners;
+use occurrences::Occurrences;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use syntax::{Class, Function, Unit};
@@ -37,6 +41,12 @@ impl LanguagePlugin for PhpLanguagePlugin {
         analyze_files(files, options, Some(members))
     }
 }
+
+/// Functions between two updates of the inferred return types. Fixed, so that recursive
+/// functions do not depend on how small memory pressure makes a batch.
+const INFERENCE_STEP: usize = 512;
+/// Rounds over functions whose callees changed type; recursion may never settle.
+const INFERENCE_ROUNDS: usize = 12;
 
 fn analyze_files(
     files: &[SourceFile],
@@ -96,6 +106,12 @@ fn analyze_files(
                 for function in declarations.functions.values_mut() {
                     function.unit = unit_index;
                 }
+                project.spans.extend(
+                    declarations
+                        .spans(&unit)
+                        .into_iter()
+                        .map(|(start, after)| ((unit_index, start), after)),
+                );
                 project.units.push(std::sync::Arc::new(unit));
                 project.classes.extend(declarations.classes);
                 project.functions.extend(declarations.functions);
@@ -129,10 +145,17 @@ fn analyze_files(
     let scope = options.incremental.as_ref().and_then(|context| {
         let declarations: Vec<Node> = project.nodes.values().cloned().collect();
         let current = incremental::declaration_surface(&declarations);
+        let mut stale = context.stale.clone();
+        if let Some(source) = members {
+            stale.extend(source.dependents(&context.added()));
+        }
         let scope = incremental::incremental_scope(&incremental::ScopeInput {
             changed: &context.changed,
             removed: &context.removed,
-            previous: &context.previous_surface,
+            previous: &context.previous.surface,
+            feeders: &context.previous.feeders,
+            listings: &context.previous.listings,
+            stale: &stale,
             current: &current,
             files,
             nodes: &declarations,
@@ -140,6 +163,15 @@ fn analyze_files(
         context.record(scope.clone());
         scope
     });
+    if let (Some(context), Some(paths)) = (&options.incremental, &scope) {
+        for (id, ty) in &context.previous.returns {
+            if let Some(f) = project.functions.get_mut(id) {
+                if !paths.contains(&project.units[f.unit].file.path) {
+                    f.inferred_return = Some(ty.clone());
+                }
+            }
+        }
+    }
     // Library declarations feed types and targets; their bodies are not analyzed.
     // Closures inside functions are analyzed by their enclosing function, which
     // knows the types of captured variables.
@@ -155,61 +187,42 @@ fn analyze_files(
         })
         .cloned()
         .collect();
-    // Two passes over the same functions: total is 2× so the bar stays honest.
-    options.progress.phase(
-        "analysis",
-        "php_flow",
-        Some(functions.len().saturating_mul(2)),
-        "functions",
+    let analyzed: BTreeSet<usize> = functions.iter().map(|f| f.unit).collect();
+    let comments = CommentOwners::build(
+        &project.units,
+        project
+            .functions
+            .values()
+            .filter(|f| analyzed.contains(&f.unit)),
     );
-    let mut workers = options.workers.min(functions.len().max(1)).max(1);
-    options
-        .progress
-        .set_workers(workers.min(functions.len().max(1)));
     let mut base_nodes = std::mem::take(&mut project.nodes);
     stamp_db_connections(&project, &mut base_nodes);
-    let base_edges = std::mem::take(&mut project.edges);
+    let mut base_edges = std::mem::take(&mut project.edges);
     let relation_edge_count = base_edges.len();
-    // Pass 1: body returns in pressure-sized batches (never abort on memory).
-    let mut offset = 0;
-    while offset < functions.len() {
-        workers = options.memory.throttle_workers(workers);
-        let batch = options.memory.flow_batch().max(1);
-        let end = (offset + batch).min(functions.len());
-        let chunk = &functions[offset..end];
-        options
-            .progress
-            .set_workers(workers.min(chunk.len().max(1)));
-        let pass1 = run_flow_pass(
-            chunk,
-            &base_nodes,
-            relation_edge_count,
-            &project,
-            options,
-            workers,
-        )?;
-        for (i, outcome) in pass1.into_iter().enumerate() {
-            let function = &chunk[i];
-            if let Ok((nodes, _, _)) = outcome {
-                if let Some(inferred) = inferred_return(function, nodes.get(&function.id)) {
-                    if let Some(f) = project.functions.get_mut(&function.id) {
-                        f.inferred_return = Some(inferred);
-                    }
-                }
-            }
+    infer_returns(
+        &mut project,
+        &functions,
+        &base_nodes,
+        relation_edge_count,
+        &comments,
+        options,
+    )?;
+    for function in project.functions.values() {
+        if let (Some(ty), Some(node)) =
+            (&function.inferred_return, base_nodes.get_mut(&function.id))
+        {
+            node.metadata[incremental::INFERRED_RETURN] = json!(ty);
         }
-        if options.memory.should_trim() {
-            crate::memory_budget::trim_allocator();
-        }
-        offset = end;
     }
     crate::memory_budget::trim_allocator();
     // Pass 2: occurrence graphs. Under pressure, finished chunks go to disk so the
     // next batch can run without holding the whole occurrence graph in RAM.
-    let mut occurrence_nodes = BTreeMap::new();
-    let mut occurrence_edges = BTreeMap::new();
-    let mut occurrence_spill: Option<crate::graph_spill::GraphSpill> = None;
-    offset = 0;
+    options
+        .progress
+        .phase("analysis", "php_flow", Some(functions.len()), "functions");
+    let mut workers = options.workers.min(functions.len().max(1)).max(1);
+    let mut occurrences = Occurrences::new(options, members);
+    let mut offset = 0;
     while offset < functions.len() {
         workers = options.memory.throttle_workers(workers);
         let batch = options.memory.flow_batch().max(1);
@@ -223,15 +236,15 @@ fn analyze_files(
             &base_nodes,
             relation_edge_count,
             &project,
+            &comments,
             options,
             workers,
         )?;
         for (i, outcome) in pass2.into_iter().enumerate() {
             let function = &chunk[i];
             match outcome {
-                Ok((nodes, edges, diagnostics)) => {
-                    occurrence_nodes.extend(nodes);
-                    occurrence_edges.extend(edges);
+                Ok((nodes, edges, diagnostics, _)) => {
+                    occurrences.extend(nodes, edges);
                     project.diagnostics.extend(diagnostics);
                 }
                 Err(error) => {
@@ -248,12 +261,8 @@ fn analyze_files(
                 }
             }
         }
-        if occurrence_nodes.len() >= options.memory.occurrence_flush_at() {
-            flush_occurrences(
-                &mut occurrence_spill,
-                &mut occurrence_nodes,
-                &mut occurrence_edges,
-            )?;
+        if occurrences.pending() >= options.memory.occurrence_flush_at() {
+            occurrences.flush(&base_nodes, &base_edges)?;
             crate::memory_budget::trim_allocator();
         } else if options.memory.should_trim() {
             crate::memory_budget::trim_allocator();
@@ -261,25 +270,21 @@ fn analyze_files(
         offset = end;
     }
     drop(functions);
-    // Declarations stay in RAM for Yii enrich / origins; occurrences may already
-    // be on disk — flush any remainder before building the snapshot.
-    if !occurrence_nodes.is_empty() || !occurrence_edges.is_empty() {
-        if occurrence_spill.is_some() {
-            flush_occurrences(
-                &mut occurrence_spill,
-                &mut occurrence_nodes,
-                &mut occurrence_edges,
-            )?;
-        } else {
-            // Small enough: keep occurrences in the in-memory snapshot.
+    // Declarations and the occurrences a framework needs are in memory from here on.
+    let spill_dir = occurrences.finish(&mut base_nodes, &mut base_edges)?;
+    let mut uses = crate::analyzer::shared::uses(base_edges.values());
+    if let (Some(context), Some(paths)) = (&options.incremental, &scope) {
+        let analyzed: BTreeSet<&str> = project.units.iter().map(|u| u.file.path.as_str()).collect();
+        let unchanged = |path: &str| !paths.contains(path) && analyzed.contains(path);
+        for (object, places) in &context.previous.shared.uses {
+            let places = places.iter().filter(|(path, _)| unchanged(path));
+            let known = uses.entry(object.clone()).or_default();
+            known.extend(places.map(|(path, line)| (path.clone(), *line)));
         }
     }
+    crate::plugins::pgsql::locate_objects(&uses, &mut base_nodes, &mut base_edges, options)?;
     project.nodes = base_nodes;
     project.edges = base_edges;
-    if occurrence_spill.is_none() {
-        project.nodes.extend(occurrence_nodes);
-        project.edges.extend(occurrence_edges);
-    }
     options
         .progress
         .phase("analysis", "php_finalize", None, "items");
@@ -289,6 +294,7 @@ fn analyze_files(
     project.classes = BTreeMap::new();
     project.functions = BTreeMap::new();
     project.closures = BTreeMap::new();
+    project.spans = HashMap::new();
     project.index = ClassIndex::default();
     project.origins();
     options.check(project.nodes.len() + project.edges.len())?;
@@ -296,13 +302,9 @@ fn analyze_files(
         nodes: project.nodes.into_values().collect(),
         edges: project.edges.into_values().collect(),
         diagnostics: project.diagnostics,
-        spill_dir: None,
+        spill_dir,
     };
-    if let Some(spill) = occurrence_spill {
-        graph.spill_dir = Some(spill.finish()?);
-    } else {
-        crate::analyzer::sync_occurrence_resolution(&mut graph);
-    }
+    crate::analyzer::sync_occurrence_resolution(&mut graph);
     Ok(graph)
 }
 
@@ -327,40 +329,12 @@ fn stamp_db_connections(project: &Project<'_>, nodes: &mut BTreeMap<String, Node
     }
 }
 
-fn flush_occurrences(
-    spill: &mut Option<crate::graph_spill::GraphSpill>,
-    nodes: &mut BTreeMap<String, crate::domain::Node>,
-    edges: &mut BTreeMap<String, crate::domain::Edge>,
-) -> Result<(), String> {
-    if nodes.is_empty() && edges.is_empty() {
-        return Ok(());
-    }
-    // Sync resolution for this chunk before it leaves RAM.
-    let mut chunk = GraphSnapshot {
-        nodes: nodes.values().cloned().collect(),
-        edges: edges.values().cloned().collect(),
-        diagnostics: Vec::new(),
-        spill_dir: None,
-    };
-    crate::analyzer::sync_occurrence_resolution(&mut chunk);
-    let sink = match spill {
-        Some(s) => s,
-        None => {
-            *spill = Some(crate::graph_spill::GraphSpill::create()?);
-            spill.as_mut().unwrap()
-        }
-    };
-    sink.append_nodes(chunk.nodes)?;
-    sink.append_edges(chunk.edges)?;
-    sink.flush()?;
-    nodes.clear();
-    edges.clear();
-    Ok(())
-}
 type FlowDelta = (
     BTreeMap<String, Node>,
     BTreeMap<String, Edge>,
     Vec<Diagnostic>,
+    // Functions whose inferred return type the body used.
+    BTreeSet<String>,
 );
 
 fn run_flow_pass(
@@ -368,6 +342,7 @@ fn run_flow_pass(
     base_nodes: &BTreeMap<String, Node>,
     relation_edge_count: usize,
     project: &Project<'_>,
+    comments: &CommentOwners,
     options: &AnalysisOptions,
     workers: usize,
 ) -> Result<Vec<Result<FlowDelta, String>>, String> {
@@ -388,16 +363,25 @@ fn run_flow_pass(
                 index: &project.index,
                 functions: &project.functions,
                 closures: &project.closures,
+                comments,
+                declarations: &project.spans,
                 nodes: NodesMap {
                     base: base_nodes,
                     local: BTreeMap::new(),
+                    added: 0,
                 },
                 edges: BTreeMap::new(),
                 diagnostics: Vec::new(),
                 relation_edge_count,
+                consulted: Default::default(),
             };
             let outcome = match flow::analyze(&mut host, function) {
-                Ok(()) => Ok((host.nodes.local, host.edges, host.diagnostics)),
+                Ok(()) => Ok((
+                    host.nodes.local,
+                    host.edges,
+                    host.diagnostics,
+                    host.consulted.into_inner(),
+                )),
                 Err(error)
                     if error.contains("time limit") || error.contains("graph element limit") =>
                 {
@@ -417,10 +401,96 @@ fn run_flow_pass(
         .collect())
 }
 
+/// Return types of functions that state none, read from their bodies. A type may come
+/// from another such function, so functions repeat until the types they used are final:
+/// the result does not depend on the order of functions.
+fn infer_returns(
+    project: &mut Project<'_>,
+    functions: &[Function],
+    base_nodes: &BTreeMap<String, Node>,
+    relation_edge_count: usize,
+    comments: &CommentOwners,
+    options: &AnalysisOptions,
+) -> Result<(), String> {
+    let mut pending: Vec<usize> = (0..functions.len())
+        .filter(|&at| !states_return(&functions[at]))
+        .collect();
+    let mut workers = options.workers.max(1);
+    // Updates so far: when a function was read, when a type changed, which types it used.
+    let mut clock = 0_usize;
+    let mut read_at = vec![0_usize; functions.len()];
+    let mut used = vec![BTreeSet::new(); functions.len()];
+    let mut changed_at: HashMap<String, usize> = HashMap::new();
+    for _ in 0..INFERENCE_ROUNDS {
+        if pending.is_empty() {
+            break;
+        }
+        options
+            .progress
+            .phase("analysis", "php_returns", Some(pending.len()), "functions");
+        for step in pending.chunks(INFERENCE_STEP) {
+            let mut inferred = Vec::new();
+            let mut rest = step;
+            while !rest.is_empty() {
+                workers = options.memory.throttle_workers(workers);
+                let (batch, next) = rest.split_at(options.memory.flow_batch().clamp(1, rest.len()));
+                rest = next;
+                let chunk: Vec<Function> = batch.iter().map(|&at| functions[at].clone()).collect();
+                options.progress.set_workers(workers.min(chunk.len()));
+                let outcomes = run_flow_pass(
+                    &chunk,
+                    base_nodes,
+                    relation_edge_count,
+                    project,
+                    comments,
+                    options,
+                    workers,
+                )?;
+                for (&at, outcome) in batch.iter().zip(outcomes) {
+                    if let Ok((nodes, _, _, consulted)) = outcome {
+                        let function = &functions[at];
+                        inferred.push((at, inferred_return(function, nodes.get(&function.id))));
+                        used[at] = consulted;
+                    }
+                }
+                if options.memory.should_trim() {
+                    crate::memory_budget::trim_allocator();
+                }
+            }
+            clock += 1;
+            for (at, ty) in inferred {
+                read_at[at] = clock;
+                let id = &functions[at].id;
+                if let Some(f) = project.functions.get_mut(id) {
+                    if f.inferred_return != ty {
+                        f.inferred_return = ty;
+                        changed_at.insert(id.clone(), clock);
+                    }
+                }
+            }
+        }
+        // A step saw the updates before it, not its own.
+        let stale = |at: &usize| {
+            let changed = |id| {
+                changed_at
+                    .get(id)
+                    .is_some_and(|&at_clock| at_clock >= read_at[*at])
+            };
+            used[*at].iter().any(changed)
+        };
+        pending = (0..functions.len()).filter(stale).collect();
+    }
+    Ok(())
+}
+
+fn states_return(function: &Function) -> bool {
+    let (declared, _) = doc::refine(&function.return_type, function.doc_return.as_deref());
+    doc::informative(&declared)
+}
+
 /// When declared/`@return` say nothing useful, take informative types from body returns.
 fn inferred_return(function: &Function, node: Option<&Node>) -> Option<String> {
-    let (declared, _) = doc::refine(&function.return_type, function.doc_return.as_deref());
-    if doc::informative(&declared) {
+    if states_return(function) {
         return None;
     }
     let types: Vec<&str> = node
@@ -492,6 +562,8 @@ fn parse_file(
 pub(super) struct NodesMap<'a> {
     base: &'a BTreeMap<String, Node>,
     local: BTreeMap<String, Node>,
+    /// Keys of `local` that `base` does not have: `len` is asked for on every statement.
+    added: usize,
 }
 impl NodesMap<'_> {
     pub(super) fn contains_key(&self, id: &str) -> bool {
@@ -505,15 +577,13 @@ impl NodesMap<'_> {
         self.local.get_mut(id)
     }
     pub(super) fn insert(&mut self, id: String, node: Node) -> Option<Node> {
+        if !self.contains_key(&id) {
+            self.added += 1;
+        }
         self.local.insert(id, node)
     }
     pub(super) fn len(&self) -> usize {
-        self.base.len()
-            + self
-                .local
-                .keys()
-                .filter(|id| !self.base.contains_key(*id))
-                .count()
+        self.base.len() + self.added
     }
 }
 impl std::ops::Index<&str> for NodesMap<'_> {
@@ -541,10 +611,14 @@ pub(super) struct FlowHost<'a> {
     pub(super) index: &'a ClassIndex,
     pub(super) functions: &'a BTreeMap<String, Function>,
     pub(super) closures: &'a BTreeMap<(usize, usize), String>,
+    pub(super) comments: &'a CommentOwners,
+    /// `(unit, first token)` → token after the declaration, see `Declarations::spans`.
+    pub(super) declarations: &'a HashMap<(usize, usize), usize>,
     pub(super) nodes: NodesMap<'a>,
     pub(super) edges: BTreeMap<String, Edge>,
     pub(super) diagnostics: Vec<Diagnostic>,
     relation_edge_count: usize,
+    pub(super) consulted: std::cell::RefCell<BTreeSet<String>>,
 }
 impl FlowHost<'_> {
     pub(super) fn elements(&self) -> usize {
@@ -632,6 +706,7 @@ pub(super) struct Project<'a> {
     index: ClassIndex,
     functions: BTreeMap<String, Function>,
     closures: BTreeMap<(usize, usize), String>,
+    spans: HashMap<(usize, usize), usize>,
     nodes: BTreeMap<String, Node>,
     edges: BTreeMap<String, Edge>,
     diagnostics: Vec<Diagnostic>,
@@ -645,6 +720,7 @@ impl<'a> Project<'a> {
             index: ClassIndex::default(),
             functions: BTreeMap::new(),
             closures: BTreeMap::new(),
+            spans: HashMap::new(),
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -1226,8 +1302,9 @@ impl<'a> Project<'a> {
     }
     fn origins(&mut self) {
         // Only materialize definitions that returns actually reference. Keep the
-        // payload to id+span: embedding every target's returns/snippets into each
+        // payload to id+path: embedding every target's returns/snippets into each
         // origin cloned the occurrence graph again and OOM'd php_finalize at 2 GiB.
+        // No line either: an edit of the target does not rebuild this function.
         let mut needed: BTreeSet<String> = BTreeSet::new();
         for n in self.nodes.values() {
             if let Some(returns) = n.metadata["returns"].as_array() {
@@ -1250,13 +1327,14 @@ impl<'a> Project<'a> {
                     id,
                     json!({
                         "id": target.id,
-                        "span": target.span,
+                        "path": target.span.path,
                     }),
                 ))
             })
             .collect();
         for n in self.nodes.values_mut() {
-            if let Some(returns) = n.metadata["returns"].as_array_mut() {
+            let returns = n.metadata.get_mut("returns");
+            if let Some(returns) = returns.and_then(Value::as_array_mut) {
                 for r in returns {
                     if let Some(origins) = r["origins"].as_array_mut() {
                         for origin in origins {

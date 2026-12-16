@@ -167,62 +167,70 @@ impl PostgresRepository {
         Ok(())
     }
 
-    fn upsert_nodes(&mut self, nodes: &[crate::domain::Node]) -> Result<()> {
-        const CHUNK: usize = 400;
-        for chunk in nodes.chunks(CHUNK) {
-            let mut json = String::with_capacity(chunk.len().saturating_mul(512).max(64));
-            json.push('[');
-            for (index, node) in chunk.iter().enumerate() {
-                if index > 0 {
-                    json.push(',');
-                }
-                json.push_str("{\"id\":");
-                json.push_str(
-                    &serde_json::to_string(&node.id)
-                        .map_err(|e| AtlasError::storage(e.to_string()))?,
-                );
-                json.push_str(",\"data\":");
-                json.push_str(
-                    &serde_json::to_string(node).map_err(|e| AtlasError::storage(e.to_string()))?,
-                );
-                json.push('}');
-            }
-            json.push(']');
-            self.query(
-                "INSERT INTO atlas_nodes (id,data) SELECT id, data FROM jsonb_to_recordset($1::jsonb) AS x(id text, data jsonb) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data",
-                &[&json],
-            )?;
+    /// Upsert whole rows in chunks; the caller owns trust and revision.
+    fn upsert_rows<T: Serialize>(
+        &mut self,
+        table: &str,
+        rows: &[T],
+        id: impl Fn(&T) -> &str,
+    ) -> Result<()> {
+        let sql = format!(
+            "INSERT INTO {table} (id,data) SELECT id, data FROM jsonb_to_recordset($1::jsonb) AS x(id text, data jsonb) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data"
+        );
+        for chunk in rows.chunks(ROW_CHUNK) {
+            self.query(&sql, &[&encode_rows(chunk, &id)?])?;
         }
         Ok(())
     }
 
-    fn upsert_edges(&mut self, edges: &[crate::domain::Edge]) -> Result<()> {
-        const CHUNK: usize = 400;
-        for chunk in edges.chunks(CHUNK) {
-            let mut json = String::with_capacity(chunk.len().saturating_mul(512).max(64));
-            json.push('[');
-            for (index, edge) in chunk.iter().enumerate() {
-                if index > 0 {
-                    json.push(',');
-                }
-                json.push_str("{\"id\":");
-                json.push_str(
-                    &serde_json::to_string(&edge.id)
-                        .map_err(|e| AtlasError::storage(e.to_string()))?,
-                );
-                json.push_str(",\"data\":");
-                json.push_str(
-                    &serde_json::to_string(edge).map_err(|e| AtlasError::storage(e.to_string()))?,
-                );
-                json.push('}');
-            }
-            json.push(']');
-            self.query(
-                "INSERT INTO atlas_edges (id,data) SELECT id, data FROM jsonb_to_recordset($1::jsonb) AS x(id text, data jsonb) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data",
-                &[&json],
-            )?;
+    /// Write only rows that are new or differ from the stored ones (revision aside).
+    fn sync_rows<T: Serialize>(
+        &mut self,
+        table: &str,
+        rows: &[T],
+        id: impl Fn(&T) -> &str,
+    ) -> Result<usize> {
+        let sql = format!(
+            "WITH written AS (
+                INSERT INTO {table} AS t (id,data)
+                SELECT x.id, jsonb_set(x.data, '{{revision}}', to_jsonb(COALESCE((old.data->>'revision')::bigint, 0) + 1))
+                FROM jsonb_to_recordset($1::jsonb) AS x(id text, data jsonb)
+                LEFT JOIN {table} old ON old.id = x.id
+                WHERE old.id IS NULL
+                   OR (old.data - 'revision' <> x.data - 'revision'
+                       AND (old.data->>'trust')::int <= (x.data->>'trust')::int)
+                ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data
+                RETURNING 1
+             ) SELECT count(*)::text FROM written"
+        );
+        let mut written = 0;
+        for chunk in rows.chunks(ROW_CHUNK) {
+            written += self
+                .query(&sql, &[&encode_rows(chunk, &id)?])?
+                .first()
+                .and_then(|row| row.first()?.as_deref()?.parse::<usize>().ok())
+                .ok_or_else(|| AtlasError::storage("missing written row count"))?;
         }
-        Ok(())
+        Ok(written)
+    }
+
+    fn analyzer_ids(
+        &mut self,
+        table: &str,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let json = serde_json::to_string(paths).map_err(|e| AtlasError::storage(e.to_string()))?;
+        let sql = format!(
+            "SELECT id FROM {table} WHERE (data->>'trust')::int <= 1 AND data->'span'->>'path' IN (SELECT jsonb_array_elements_text($1::jsonb))"
+        );
+        Ok(self
+            .query(&sql, &[&json])?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+            .collect())
     }
 
     fn objects_for_paths<T: DeserializeOwned>(
@@ -257,7 +265,25 @@ impl PostgresRepository {
 
 impl Repository for PostgresRepository {
     fn source_paths(&mut self) -> Result<Vec<String>> {
-        Ok(self.query("SELECT path FROM (SELECT data->'span'->>'path' AS path FROM atlas_nodes UNION SELECT data->'span'->>'path' AS path FROM atlas_edges) p WHERE path IS NOT NULL AND path <> '' ORDER BY path",&[])?.into_iter().filter_map(|row|row.into_iter().next().flatten()).collect())
+        let mut paths = std::collections::BTreeSet::new();
+        for table in ["atlas_nodes", "atlas_edges"] {
+            // Steps from one distinct path to the next through the path index; a plain
+            // DISTINCT reads every row of the graph.
+            let sql = format!(
+                "WITH RECURSIVE step(path) AS (
+                    SELECT min(data->'span'->>'path') FROM {table}
+                    UNION ALL
+                    SELECT (SELECT min(data->'span'->>'path') FROM {table} WHERE data->'span'->>'path' > step.path)
+                    FROM step WHERE step.path IS NOT NULL
+                 ) SELECT path FROM step WHERE path <> ''"
+            );
+            paths.extend(
+                self.query(&sql, &[])?
+                    .into_iter()
+                    .filter_map(|row| row.into_iter().next().flatten()),
+            );
+        }
+        Ok(paths.into_iter().collect())
     }
     fn begin(&mut self) -> Result<()> {
         if self.transaction {
@@ -289,6 +315,18 @@ impl Repository for PostgresRepository {
     fn edges(&mut self) -> Result<Vec<Edge>> {
         self.objects("SELECT data FROM atlas_edges", &[])
     }
+    fn edges_of_kind(&mut self, kind: &str) -> Result<Vec<Edge>> {
+        self.objects(
+            "SELECT data FROM atlas_edges WHERE data->>'kind'=$1",
+            &[kind],
+        )
+    }
+    fn edges_marked(&mut self, key: &str) -> Result<Vec<Edge>> {
+        self.objects(
+            "SELECT data FROM atlas_edges WHERE data->'metadata'->$1 = 'true'::jsonb",
+            &[key],
+        )
+    }
     fn nodes_for_paths(&mut self, paths: &std::collections::BTreeSet<String>) -> Result<Vec<Node>> {
         self.objects_for_paths("atlas_nodes", paths)
     }
@@ -305,7 +343,11 @@ impl Repository for PostgresRepository {
         let nodes_json =
             serde_json::to_string(node_ids).map_err(|e| AtlasError::storage(e.to_string()))?;
         self.objects(
-            "SELECT data FROM atlas_edges WHERE data->'span'->>'path' IN (SELECT jsonb_array_elements_text($1::jsonb)) OR from_id IN (SELECT jsonb_array_elements_text($2::jsonb)) OR to_id IN (SELECT jsonb_array_elements_text($2::jsonb))",
+            // One index scan per condition; joined with OR they filter the whole table.
+            "SELECT data FROM atlas_edges WHERE id IN (
+                SELECT id FROM atlas_edges WHERE data->'span'->>'path' IN (SELECT jsonb_array_elements_text($1::jsonb))
+                UNION SELECT id FROM atlas_edges WHERE from_id IN (SELECT jsonb_array_elements_text($2::jsonb))
+                UNION SELECT id FROM atlas_edges WHERE to_id IN (SELECT jsonb_array_elements_text($2::jsonb)))",
             &[&paths_json, &nodes_json],
         )
     }
@@ -339,41 +381,23 @@ impl Repository for PostgresRepository {
             &[&paths_json, &nodes_json],
         )
     }
-    fn clear_analyzer_facts_for_paths(
+    fn sync_nodes(&mut self, nodes: &[Node]) -> Result<usize> {
+        self.sync_rows("atlas_nodes", nodes, |node| &node.id)
+    }
+    fn sync_edges(&mut self, edges: &[Edge]) -> Result<usize> {
+        self.sync_rows("atlas_edges", edges, |edge| &edge.id)
+    }
+    fn analyzer_node_ids(
         &mut self,
         paths: &std::collections::BTreeSet<String>,
-    ) -> Result<(usize, usize)> {
-        if paths.is_empty() {
-            return Ok((0, 0));
-        }
-        let json = serde_json::to_string(paths).map_err(|e| AtlasError::storage(e.to_string()))?;
-        // Edges first (path-scoped); node delete cascades remaining references.
-        let edges = self.query(
-            "WITH doomed AS (
-                DELETE FROM atlas_edges
-                WHERE COALESCE((data->>'trust')::int, 1) <= 1
-                  AND data->'span'->>'path' IN (SELECT jsonb_array_elements_text($1::jsonb))
-                RETURNING 1
-             ) SELECT count(*)::text FROM doomed",
-            &[&json],
-        )?;
-        let nodes = self.query(
-            "WITH doomed AS (
-                DELETE FROM atlas_nodes
-                WHERE COALESCE((data->>'trust')::int, 1) <= 1
-                  AND data->'span'->>'path' IN (SELECT jsonb_array_elements_text($1::jsonb))
-                RETURNING 1
-             ) SELECT count(*)::text FROM doomed",
-            &[&json],
-        )?;
-        let parse = |rows: Vec<Vec<Option<String>>>| {
-            rows.into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next().flatten())
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-        Ok((parse(nodes), parse(edges)))
+    ) -> Result<Vec<String>> {
+        self.analyzer_ids("atlas_nodes", paths)
+    }
+    fn analyzer_edge_ids(
+        &mut self,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>> {
+        self.analyzer_ids("atlas_edges", paths)
     }
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
         Ok(self
@@ -392,10 +416,10 @@ impl Repository for PostgresRepository {
         self.put_edges(std::slice::from_ref(e))
     }
     fn put_nodes(&mut self, nodes: &[Node]) -> Result<()> {
-        self.upsert_nodes(nodes)
+        self.upsert_rows("atlas_nodes", nodes, |node| &node.id)
     }
     fn put_edges(&mut self, edges: &[Edge]) -> Result<()> {
-        self.upsert_edges(edges)
+        self.upsert_rows("atlas_edges", edges, |edge| &edge.id)
     }
     fn delete_node(&mut self, id: &str) -> Result<()> {
         self.delete_nodes(&[id.to_owned()])
@@ -466,13 +490,18 @@ impl Repository for PostgresRepository {
         &mut self,
         files: &std::collections::BTreeMap<String, String>,
     ) -> Result<()> {
-        self.execute_static("DELETE FROM atlas_source_files")?;
-        for (path, hash) in files {
-            self.query(
-                "INSERT INTO atlas_source_files(path, content_hash) VALUES ($1,$2)",
-                &[path, hash],
-            )?;
-        }
+        let json = serde_json::to_string(files).map_err(|e| AtlasError::storage(e.to_string()))?;
+        self.query(
+            "DELETE FROM atlas_source_files WHERE NOT $1::jsonb ? path",
+            &[&json],
+        )?;
+        self.query(
+            "INSERT INTO atlas_source_files AS stored (path, content_hash)
+             SELECT key, value FROM jsonb_each_text($1::jsonb)
+             ON CONFLICT(path) DO UPDATE SET content_hash=EXCLUDED.content_hash
+             WHERE stored.content_hash <> EXCLUDED.content_hash",
+            &[&json],
+        )?;
         Ok(())
     }
     fn upsert_source_files(
@@ -693,6 +722,20 @@ impl Repository for PostgresRepository {
             &[id],
         )
     }
+}
+
+/// Rows per statement while writing the graph.
+const ROW_CHUNK: usize = 400;
+
+/// `[{"id":…,"data":{…}},…]` for `jsonb_to_recordset`.
+fn encode_rows<T: Serialize>(rows: &[T], id: impl Fn(&T) -> &str) -> Result<String> {
+    #[derive(Serialize)]
+    struct Row<'a, T> {
+        id: &'a str,
+        data: &'a T,
+    }
+    let rows: Vec<_> = rows.iter().map(|data| Row { id: id(data), data }).collect();
+    serde_json::to_string(&rows).map_err(|e| AtlasError::storage(e.to_string()))
 }
 
 fn cstring(value: &str) -> Result<CString> {

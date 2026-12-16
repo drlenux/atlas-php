@@ -5,7 +5,7 @@ use super::{
     tokens::{self, TokenKind},
     FlowHost,
 };
-use crate::domain::Node;
+use crate::{analyzer::incremental::LISTING, domain::Node};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -205,24 +205,9 @@ impl Scope<'_, '_> {
                 continue;
             }
             self.read_annotations(i);
-            // Nested decls only — do not skip the function currently being analyzed
-            // (file-scope bodies start at token 0 and would otherwise no-op).
-            if let Some(f) =
-                self.project.functions.values().find(|f| {
-                    f.id != self.function.id && f.unit == self.function.unit && f.start == i
-                })
-            {
-                i = f.end;
-                continue;
-            }
-            // File-scope analysis: skip class-like declarations already owned by Project.
-            if let Some(c) = self
-                .project
-                .classes
-                .values()
-                .find(|c| c.unit == self.function.unit && c.start == i)
-            {
-                i = c.end;
+            // Nested functions and class-like declarations are analyzed on their own.
+            if let Some(&after) = self.project.declarations.get(&(self.function.unit, i)) {
+                i = after;
                 continue;
             }
             if self.unit.is(i, "namespace") || self.unit.is(i, "use") || self.unit.is(i, "declare")
@@ -647,7 +632,7 @@ impl Scope<'_, '_> {
                 continue;
             }
             let text = self.unit.tokens[i].text.to_ascii_lowercase();
-            if depth == 1 && alt_ends.iter().any(|e| *e == text) {
+            if depth == 1 && alt_ends.iter().any(|e| *e == text) && self.ends_alternative(i) {
                 if text.starts_with("end") {
                     let after = if self.unit.is(i + 1, ";") {
                         i + 2
@@ -683,6 +668,24 @@ impl Scope<'_, '_> {
             i += 1;
         }
         Err("unclosed alternative control-flow block".into())
+    }
+
+    /// `else:` / `elseif (…):` continue a colon block. Without the colon they belong to a
+    /// nested brace or single-statement `if`.
+    fn ends_alternative(&self, i: usize) -> bool {
+        let colon = if self.unit.is(i, "else") {
+            Some(i + 1)
+        } else if self.unit.is(i, "elseif") {
+            self.unit
+                .pairs
+                .get(i + 1)
+                .copied()
+                .flatten()
+                .map(|close| close + 1)
+        } else {
+            return true;
+        };
+        colon.is_some_and(|at| self.unit.is(at, ":"))
     }
 
     /// Nested `if (`…`):` / `foreach (`…`):` / … — returns index after the `:`.
@@ -829,6 +832,9 @@ impl Scope<'_, '_> {
                 if self.records_dirty(member, &call.receiver_class) {
                     metadata["persist"] = json!("changed_only");
                     metadata["compare"] = json!("strict");
+                }
+                if self.lists_no_fields(member, &call.receiver_class) {
+                    metadata[LISTING] = json!(true);
                 }
                 if structured {
                     if let Some(open) = self.unit.pairs[expr.end - 1].filter(|o| *o < expr.end) {
@@ -1040,7 +1046,7 @@ impl Scope<'_, '_> {
                         "analysis_limitation",
                         format!(
                             "Expression semantics are unknown: {}",
-                            self.unit.text(expr.start, expr.end)
+                            one_line(&self.unit.text(expr.start, expr.end))
                         ),
                     );
                 }
@@ -1617,6 +1623,22 @@ impl Scope<'_, '_> {
         ) && self.extends_active_record(receiver_class)
     }
 
+    /// A call that writes every field of a model without known fields produces no field
+    /// facts. The mark on the call lets a later run find it once the model gets a field.
+    fn lists_no_fields(&self, member: &str, receiver_class: &str) -> bool {
+        matches!(
+            member.to_ascii_lowercase().as_str(),
+            "save" | "insert" | "upsert" | "load" | "loadmultiple" | "delete"
+        ) && {
+            let parts = class_parts(receiver_class);
+            let known = parts
+                .iter()
+                .filter_map(|part| self.project.classes.get(erase(part)));
+            let mut fields = known.map(|class| class.properties.len()).peekable();
+            fields.peek().is_some() && fields.all(|count| count == 0)
+        }
+    }
+
     fn extends_active_record(&self, class: &str) -> bool {
         const BASES: [&str; 2] = ["yii\\db\\ActiveRecord", "yii\\db\\BaseActiveRecord"];
         let mut seen = BTreeSet::new();
@@ -1707,7 +1729,7 @@ impl Scope<'_, '_> {
                 "resolution": if target.is_some() { "resolved" } else { "unresolved" },
                 "framework_evidence": evidence,
                 "call_expression": self.unit.text(call.start, call.end),
-                "mass_load": true,
+                (LISTING): true,
             });
             if write && self.records_dirty(member, receiver_class) {
                 meta["persist"] = json!("changed_only");
@@ -2619,45 +2641,10 @@ impl Scope<'_, '_> {
         format!("{key}:{}", *count)
     }
     fn index_comments(&mut self) -> Result<(), String> {
-        let Some((body_start, body_end)) = self.function.body else {
-            return Ok(());
-        };
-        if body_start >= body_end || body_start >= self.unit.tokens.len() {
-            return Ok(());
-        }
-        let range_start = self.unit.tokens[body_start].start;
-        let range_end = self.unit.tokens[body_end.saturating_sub(1).max(body_start)].end;
-        let comments = self.unit.comments.clone();
-        for comment in comments {
-            if comment.end <= range_start || comment.start >= range_end {
-                continue;
-            }
-            // File scopes and outer closures also span nested function bodies.
-            // Only the innermost owner indexes a comment in such a body.
-            if self.project.functions.values().any(|function| {
-                function.unit == self.function.unit
-                    && function.id != self.function.id
-                    && function.body.is_some_and(|(start, end)| {
-                        start >= body_start
-                            && end <= body_end
-                            && self
-                                .unit
-                                .tokens
-                                .get(start)
-                                .is_some_and(|t| t.start <= comment.start)
-                            && self
-                                .unit
-                                .tokens
-                                .get(end.saturating_sub(1))
-                                .is_some_and(|t| t.end >= comment.end)
-                    })
-            }) {
-                continue;
-            }
-            if !comment_signal(&comment.text) {
-                continue;
-            }
-            self.emit_commented_site(&comment)?;
+        let unit = Arc::clone(&self.unit);
+        let comments = self.project.comments;
+        for &index in comments.of(&self.function.id) {
+            self.emit_commented_site(&unit.comments[index])?;
         }
         Ok(())
     }
@@ -2665,14 +2652,16 @@ impl Scope<'_, '_> {
         let text = comment.text.trim().trim_end_matches(';').trim();
         let lower = text.to_ascii_lowercase();
         // Member calls, free-function calls (`memory_get_usage()`), and returns.
-        let site_kind =
-            if text.contains("->") || text.contains("::") || free_function_call_comment(text) {
-                "call_site"
-            } else if lower.starts_with("return") {
-                "return_site"
-            } else {
-                return Ok(());
-            };
+        let site_kind = if text.contains("->")
+            || text.contains("::")
+            || super::comments::free_function_call_comment(text)
+        {
+            "call_site"
+        } else if lower.starts_with("return") {
+            "return_site"
+        } else {
+            return Ok(());
+        };
         let line = comment.line.to_string();
         let fp = tokens::fingerprint([comment.text.as_str(), line.as_str()]);
         let id = format!("{site_kind}:{}:comment:{fp}", self.function.id);
@@ -3251,6 +3240,10 @@ impl Scope<'_, '_> {
         };
         let (declared, annotated) = refine(&f.return_type, f.doc_return.as_deref());
         if !informative(&declared) {
+            self.project
+                .consulted
+                .borrow_mut()
+                .insert(target.to_owned());
             if let Some(inferred) = f.inferred_return.as_deref().filter(|ty| informative(ty)) {
                 return Typed::code(inferred.to_owned());
             }
@@ -3550,47 +3543,6 @@ fn constant_reference(expr: &Expr, unit: &super::syntax::Unit) -> Option<String>
     Some(format!("{recv}::{member}"))
 }
 
-fn comment_signal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    text.contains('$')
-        || text.contains("->")
-        || text.contains("::")
-        || free_function_call_comment(text)
-        || lower.contains("function")
-        || lower.contains("class")
-        || lower.contains("return")
-}
-
-/// `memory_get_usage()`, `$end = memory_get_usage()`, `gc_collect_cycles()` in comments.
-fn free_function_call_comment(text: &str) -> bool {
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            let mut end = i + c.len_utf8();
-            while let Some(&(j, d)) = chars.peek() {
-                if d.is_ascii_alphanumeric() || d == '_' {
-                    end = j + d.len_utf8();
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            let _ = end;
-            while matches!(chars.peek(), Some(&(_, d)) if d.is_whitespace()) {
-                chars.next();
-            }
-            if matches!(chars.peek(), Some(&(_, '('))) {
-                let before = &text[..start];
-                if before.ends_with("->") || before.ends_with("?->") || before.ends_with("::") {
-                    continue;
-                }
-                return true;
-            }
-        }
-    }
-    false
-}
 fn union<'a>(types: impl IntoIterator<Item = &'a str>) -> String {
     let mut parts = Vec::new();
     for ty in types {
@@ -3936,6 +3888,14 @@ const GUARD_CONDITION_MAX: usize = 120;
 
 /// Stored width of one argument value; names are never clipped, only values.
 const ARG_VALUE_MAX: usize = 32;
+
+/// Source fragment of a diagnostic: the place is in `path:line`, the text only hints at it.
+fn one_line(text: &str) -> String {
+    const MAX: usize = 160;
+    // Words beyond the limit are never joined: a fragment can be a whole class.
+    let words = text.split_whitespace().take(MAX);
+    clip_text(words.collect::<Vec<_>>().join(" "), MAX)
+}
 
 fn clip_text(text: String, max: usize) -> String {
     if text.len() <= max {

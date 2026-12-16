@@ -4,8 +4,6 @@
 //! the index: under pressure it shrinks parallelism and batch size, trims the
 //! allocator, and asks the coordinator to spill earlier so a full pass can finish.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 /// Fraction of the limit → start cutting workers / batch size.
 const ELEVATED_FRACTION: f64 = 0.55;
 /// Fraction → single worker, small batches, prefer spill.
@@ -22,12 +20,14 @@ const SPILL_NORMAL: usize = 50_000;
 const SPILL_HIGH: usize = 10_000;
 const SPILL_CRITICAL: usize = 2_000;
 
-/// Injected usage for tests (`0` = read the real process/cgroup).
-static TEST_USED_MB: AtomicU64 = AtomicU64::new(0);
-
-/// Test-only: force reported usage in MiB. `0` restores live probes.
-pub fn set_test_used_mb(mb: u64) {
-    TEST_USED_MB.store(mb, Ordering::SeqCst);
+#[cfg(test)]
+thread_local! {
+    /// Injected usage in MiB (`0` = read the real process/cgroup). Tests run in parallel threads.
+    static TEST_USED_MB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn set_test_used_mb(mb: u64) {
+    TEST_USED_MB.set(mb);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,27 +38,53 @@ pub enum Pressure {
     Critical,
 }
 
+/// When occurrences leave memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Spill {
+    /// By the size of the graph and memory pressure.
+    #[default]
+    Measured,
+    Never,
+    Always,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MemoryBudget {
     /// Cap from `ATLAS_MEMORY_LIMIT_MB`. `0` → always Low (unit tests / unset).
     pub limit_mb: u64,
+    /// Fixed pressure instead of a measured one (tests).
+    pub forced: Option<Pressure>,
+    pub spill: Spill,
 }
 
 impl MemoryBudget {
     pub fn from_limit_mb(limit_mb: u64) -> Self {
-        Self { limit_mb }
+        Self {
+            limit_mb,
+            ..Self::default()
+        }
+    }
+    /// Unlimited memory with a fixed way to keep occurrences (consistency checks).
+    pub fn with_spill(spill: Spill) -> Self {
+        Self {
+            spill,
+            ..Self::default()
+        }
     }
 
     /// Current process/cgroup usage in MiB when observable.
     pub fn used_mb(&self) -> Option<u64> {
-        let forced = TEST_USED_MB.load(Ordering::SeqCst);
-        if forced > 0 {
-            return Some(forced);
+        #[cfg(test)]
+        if TEST_USED_MB.get() > 0 {
+            return Some(TEST_USED_MB.get());
         }
         cgroup_usage_mb().or_else(process_rss_mb)
     }
 
     pub fn pressure(&self) -> Pressure {
+        if let Some(pressure) = self.forced {
+            return pressure;
+        }
         let limit = self.limit_mb;
         if limit == 0 {
             return Pressure::Low;
@@ -100,6 +126,11 @@ impl MemoryBudget {
 
     /// Spill graph to disk once node count reaches this (lower under pressure).
     pub fn spill_node_threshold(&self) -> usize {
+        match self.spill {
+            Spill::Never => return usize::MAX,
+            Spill::Always => return 1,
+            Spill::Measured => {}
+        }
         match self.pressure() {
             Pressure::Low | Pressure::Elevated => SPILL_NORMAL,
             Pressure::High => SPILL_HIGH,
@@ -109,6 +140,11 @@ impl MemoryBudget {
 
     /// Flush occurrence chunks mid-pass once this many sit in RAM.
     pub fn occurrence_flush_at(&self) -> usize {
+        match self.spill {
+            Spill::Never => return usize::MAX,
+            Spill::Always => return 1,
+            Spill::Measured => {}
+        }
         match self.pressure() {
             Pressure::Low => SPILL_NORMAL,
             Pressure::Elevated => 5_000,

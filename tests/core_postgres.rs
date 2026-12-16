@@ -567,3 +567,160 @@ fn postgres_class_method_search_works_in_every_mode() {
         .unwrap();
     r.commit().unwrap();
 }
+
+#[test]
+#[ignore = "requires ATLAS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+fn postgres_sync_writes_only_the_difference_and_keeps_higher_trust() {
+    let mut r = connection();
+    let id = unique();
+    let path = format!("{id}.php");
+    let (mut a, b) = (
+        node(&format!("{id}-a"), &path),
+        node(&format!("{id}-b"), &path),
+    );
+    let edge = Edge {
+        id: format!("{id}-e"),
+        kind: "calls".into(),
+        from: a.id.clone(),
+        to: Some(b.id.clone()),
+        span: a.span.clone(),
+        metadata: json!({"n": 1.50, "text": "' ש"}),
+        trust: 1,
+        revision: 0,
+    };
+    r.begin().unwrap();
+    assert_eq!(r.sync_nodes(&[a.clone(), b.clone()]).unwrap(), 2);
+    assert_eq!(r.sync_edges(std::slice::from_ref(&edge)).unwrap(), 1);
+    assert_eq!(r.sync_nodes(&[a.clone(), b.clone()]).unwrap(), 0);
+    assert_eq!(r.sync_edges(std::slice::from_ref(&edge)).unwrap(), 0);
+    assert_eq!(r.edge(&edge.id).unwrap().unwrap().revision, 1);
+
+    a.metadata = json!({"type": "string"});
+    assert_eq!(r.sync_nodes(&[a.clone(), b.clone()]).unwrap(), 1);
+    let stored = r.node(&a.id).unwrap().unwrap();
+    assert_eq!((stored.revision, &stored.metadata), (2, &a.metadata));
+    assert_eq!(r.node(&b.id).unwrap().unwrap().revision, 1);
+
+    let mut approved = b.clone();
+    approved.trust = 3;
+    approved.metadata = json!({"type": "approved"});
+    r.put_node(&approved).unwrap();
+    assert_eq!(r.sync_nodes(std::slice::from_ref(&b)).unwrap(), 0);
+    assert_eq!(r.node(&b.id).unwrap().unwrap(), approved);
+
+    let paths = [path].into();
+    assert_eq!(r.analyzer_node_ids(&paths).unwrap(), [a.id]);
+    assert_eq!(r.analyzer_edge_ids(&paths).unwrap(), [edge.id]);
+    r.rollback().unwrap();
+}
+
+#[test]
+#[ignore = "requires ATLAS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+fn postgres_lists_every_graph_path_and_selects_edges_by_path_or_endpoint() {
+    let mut r = connection();
+    let id = unique();
+    let file = |n: usize| format!("{id}/{n}.php");
+    r.begin().unwrap();
+    let nodes: Vec<_> = (0..4)
+        .map(|n| node(&format!("{id}-{n}"), &file(n % 3)))
+        .collect();
+    r.put_nodes(&nodes).unwrap();
+    let edge = |n: usize, from: usize, to: Option<usize>, path: String| Edge {
+        id: format!("{id}-e{n}"),
+        kind: "calls".into(),
+        from: nodes[from].id.clone(),
+        to: to.map(|to| nodes[to].id.clone()),
+        span: SourceSpan {
+            path,
+            start_line: 1,
+            end_line: 1,
+        },
+        metadata: json!({}),
+        trust: 1,
+        revision: 1,
+    };
+    r.put_edges(&[
+        edge(0, 0, Some(1), file(0)),
+        edge(1, 1, None, file(7)),
+        edge(2, 2, Some(3), file(2)),
+        edge(3, 1, Some(0), file(1)),
+    ])
+    .unwrap();
+
+    let mut expected: std::collections::BTreeSet<String> = r
+        .nodes()
+        .unwrap()
+        .into_iter()
+        .map(|n| n.span.path)
+        .collect();
+    expected.extend(r.edges().unwrap().into_iter().map(|e| e.span.path));
+    expected.remove("");
+    assert!(
+        expected.contains(&file(7)),
+        "edge-only paths are listed too"
+    );
+    assert_eq!(r.source_paths().unwrap(), Vec::from_iter(expected));
+
+    let mut ids: Vec<_> = r
+        .edges_for_paths(&[file(7)].into(), &[nodes[0].id.clone()].into())
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, [0, 1, 3].map(|n| format!("{id}-e{n}")));
+    r.rollback().unwrap();
+}
+
+#[test]
+#[ignore = "requires ATLAS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+fn postgres_source_baseline_is_replaced_exactly() {
+    let mut r = connection();
+    r.begin().unwrap();
+    let files = |items: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(p, h)| (p.to_string(), h.to_string()))
+            .collect()
+    };
+    for next in [
+        files(&[("a.php", "1"), ("b'.php", "1"), ("c.php", "1")]),
+        files(&[("a.php", "1"), ("b'.php", "2"), ("d.php", "1")]),
+        files(&[]),
+    ] {
+        r.replace_source_files(&next).unwrap();
+        assert_eq!(r.source_files().unwrap(), next);
+    }
+    r.rollback().unwrap();
+}
+
+#[test]
+#[ignore = "requires ATLAS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+fn postgres_selects_edges_by_kind() {
+    let mut r = connection();
+    r.begin().unwrap();
+    let id = unique();
+    let source = node(&format!("{id}-n"), "kind.php");
+    r.put_node(&source).unwrap();
+    let edge = |kind: &str| Edge {
+        id: format!("{id}-{kind}"),
+        kind: kind.into(),
+        from: source.id.clone(),
+        to: None,
+        span: source.span.clone(),
+        metadata: json!({}),
+        trust: 1,
+        revision: 1,
+    };
+    r.put_edges(&[edge("renders"), edge("calls")]).unwrap();
+    let found = r.edges_of_kind("renders").unwrap();
+    assert!(found.iter().all(|e| e.kind == "renders"));
+    assert!(found.iter().any(|e| e.id == format!("{id}-renders")));
+    let mut listed = edge("listed");
+    listed.metadata = json!({"mass_load": true});
+    r.put_edges(&[listed.clone()]).unwrap();
+    let marked = r.edges_marked("mass_load").unwrap();
+    assert!(marked.iter().any(|e| e.id == listed.id));
+    assert!(marked.iter().all(|e| e.metadata["mass_load"] == true));
+    r.rollback().unwrap();
+}

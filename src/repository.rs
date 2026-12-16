@@ -9,6 +9,15 @@ pub trait Repository: Send {
     fn rollback(&mut self) -> Result<()>;
     fn nodes(&mut self) -> Result<Vec<Node>>;
     fn edges(&mut self) -> Result<Vec<Edge>>;
+    fn edges_of_kind(&mut self, kind: &str) -> Result<Vec<Edge>> {
+        let edges = self.edges()?.into_iter();
+        Ok(edges.filter(|e| e.kind == kind).collect())
+    }
+    /// Edges whose metadata has `key: true`.
+    fn edges_marked(&mut self, key: &str) -> Result<Vec<Edge>> {
+        let edges = self.edges()?.into_iter();
+        Ok(edges.filter(|e| e.metadata[key] == true).collect())
+    }
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
     fn edge(&mut self, id: &str) -> Result<Option<Edge>>;
     fn put_node(&mut self, node: &Node) -> Result<()>;
@@ -166,38 +175,62 @@ pub trait Repository: Send {
             .collect())
     }
 
-    /// Drop analyzer-owned facts (`trust ≤ 1`) in `paths` without loading their JSON.
-    /// Returns `(deleted_nodes, deleted_edges)` counts. Protected objects stay.
-    fn clear_analyzer_facts_for_paths(
-        &mut self,
-        paths: &BTreeSet<String>,
-    ) -> Result<(usize, usize)> {
-        if paths.is_empty() {
-            return Ok((0, 0));
+    /// Store analyzer results: insert new nodes and rewrite those whose content differs,
+    /// advancing the stored revision. Equal nodes and higher trust stay untouched.
+    /// Returns how many rows were written.
+    fn sync_nodes(&mut self, nodes: &[Node]) -> Result<usize> {
+        let mut changed = Vec::new();
+        for node in nodes {
+            let mut next = node.clone();
+            next.revision = 1;
+            if let Some(old) = self.node(&node.id)? {
+                next.revision = old.revision;
+                if next == old || old.trust > next.trust {
+                    continue;
+                }
+                next.revision += 1;
+            }
+            changed.push(next);
         }
-        let drop_nodes: Vec<String> = self
+        self.put_nodes(&changed)?;
+        Ok(changed.len())
+    }
+    /// The same contract as [`Repository::sync_nodes`] for edges.
+    fn sync_edges(&mut self, edges: &[Edge]) -> Result<usize> {
+        let mut changed = Vec::new();
+        for edge in edges {
+            let mut next = edge.clone();
+            next.revision = 1;
+            if let Some(old) = self.edge(&edge.id)? {
+                next.revision = old.revision;
+                if next == old || old.trust > next.trust {
+                    continue;
+                }
+                next.revision += 1;
+            }
+            changed.push(next);
+        }
+        self.put_edges(&changed)?;
+        Ok(changed.len())
+    }
+
+    /// IDs of analyzer-owned (`trust ≤ 1`) nodes in `paths`.
+    fn analyzer_node_ids(&mut self, paths: &BTreeSet<String>) -> Result<Vec<String>> {
+        Ok(self
             .nodes_for_paths(paths)?
             .into_iter()
             .filter(|n| n.trust <= 1)
             .map(|n| n.id)
-            .collect();
-        let drop_node_set: BTreeSet<_> = drop_nodes.iter().cloned().collect();
-        let drop_edges: Vec<String> = self
-            .edges()?
+            .collect())
+    }
+    /// IDs of analyzer-owned (`trust ≤ 1`) edges in `paths`.
+    fn analyzer_edge_ids(&mut self, paths: &BTreeSet<String>) -> Result<Vec<String>> {
+        Ok(self
+            .edges_for_paths(paths, &BTreeSet::new())?
             .into_iter()
-            .filter(|e| {
-                e.trust <= 1
-                    && (paths.contains(&e.span.path)
-                        || drop_node_set.contains(&e.from)
-                        || e.to.as_ref().is_some_and(|id| drop_node_set.contains(id)))
-            })
+            .filter(|e| e.trust <= 1)
             .map(|e| e.id)
-            .collect();
-        let edges_n = drop_edges.len();
-        self.delete_edges(&drop_edges)?;
-        let nodes_n = drop_nodes.len();
-        self.delete_nodes(&drop_nodes)?;
-        Ok((nodes_n, edges_n))
+            .collect())
     }
 
     fn source_paths(&mut self) -> Result<Vec<String>> {

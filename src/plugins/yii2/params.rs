@@ -1,7 +1,8 @@
 //! Top-level keys in `**/config/params.php` → `config_key` nodes (searchable definitions).
+use super::graph_index::GraphIndex;
 use super::syntax::{self, Expression, Names};
 use crate::analyzer::{AnalysisOptions, SourceFile};
-use crate::domain::{GraphSnapshot, Node, SourceSpan};
+use crate::domain::{Node, SourceSpan};
 use crate::plugins::php::tokens::tokenize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 /// Index string keys of the top-level `return [ … ]` in Yii params config files.
 pub(super) fn enrich_params(
     files: &[SourceFile],
-    graph: &mut GraphSnapshot,
+    graph: &mut GraphIndex<'_>,
     options: &AnalysisOptions,
 ) -> Result<(), String> {
     options
@@ -33,11 +34,10 @@ pub(super) fn enrich_params(
             Ok(())
         },
     )?;
-    let mut known: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     for slot in slots {
         for node in slot.expect("yii2 params worker filled its slot")? {
-            if known.insert(node.id.clone()) {
-                graph.nodes.push(node);
+            if !graph.has_node(&node.id) {
+                graph.push_node(node);
             }
         }
     }

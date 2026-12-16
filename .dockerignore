@@ -5,3 +5,4 @@ artifacts
 .env
 .env.*
 WORKTREE_LOCATION.txt
+brag-output
