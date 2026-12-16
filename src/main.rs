@@ -1,10 +1,12 @@
 use code_atlas::{
     config::Config,
+    consistency::{self, CheckOptions},
     http::{self, HttpConfig, RpcReply},
     indexer::IndexCoordinator,
     panic_guard,
     postgres::PostgresRepository,
     project::{discover, pending_paths, Debouncer},
+    repository::Repository,
     service::AtlasService,
     service_pool::ServicePool,
 };
@@ -29,7 +31,7 @@ fn main() {
 fn execute() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     if mode == "--help" || mode == "help" {
-        println!("code-atlas [serve|index|migrate|stdio|plugins|healthcheck]\nConfiguration: ATLAS_* environment variables; see .env.example and README.md");
+        println!("code-atlas [serve|index|check [files]|migrate|stdio|plugins|healthcheck]\nConfiguration: ATLAS_* environment variables; see .env.example and README.md");
         return Ok(());
     }
     if mode == "plugins" {
@@ -38,6 +40,9 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
     }
     if mode == "healthcheck" {
         return healthcheck();
+    }
+    if mode == "check" {
+        return check();
     }
     if !["serve", "index", "migrate", "stdio"].contains(&mode.as_str()) {
         return Err("unknown command; use --help".into());
@@ -126,6 +131,40 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         stop.store(true, Ordering::Relaxed);
         result
     })?;
+    Ok(())
+}
+
+/// Compares incremental and full graphs on a copy of the project; its database stays untouched.
+fn check() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env()?;
+    let mut options = CheckOptions::default();
+    if let Some(files) = std::env::args().nth(2) {
+        options.files = files
+            .parse()
+            .ok()
+            .filter(|files| *files > 0)
+            .ok_or("check: the number of files per kind of edit must be positive")?;
+    }
+    if let Ok(url) = std::env::var("ATLAS_CHECK_DATABASE_URL") {
+        let mut repository = PostgresRepository::connect(&url)?;
+        // Before the migration: a database in use must not change at all. A failed read
+        // means there is no schema yet.
+        if repository.nodes().is_ok_and(|nodes| !nodes.is_empty()) {
+            return Err("check: ATLAS_CHECK_DATABASE_URL already holds a graph".into());
+        }
+        repository.migrate()?;
+        options.repository = Some(Box::new(repository));
+    }
+    let outcome = consistency::check(&config, options, &mut |line| println!("{line}"))?;
+    if !outcome.differences.is_empty() {
+        return Err(format!(
+            "check: {} kinds of differences after {} edits",
+            outcome.differences.len(),
+            outcome.edits
+        )
+        .into());
+    }
+    println!("graphs are equal after {} edits", outcome.edits);
     Ok(())
 }
 

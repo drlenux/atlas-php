@@ -8,6 +8,7 @@ use std::{
 };
 pub mod incremental;
 mod registry;
+pub mod shared;
 pub use registry::PluginRegistry;
 
 #[derive(Clone, Debug)]
@@ -47,7 +48,9 @@ pub struct AnalysisOptions {
 pub struct Incremental {
     pub changed: std::collections::BTreeSet<String>,
     pub removed: std::collections::BTreeSet<String>,
-    pub previous_surface: incremental::Surface,
+    pub previous: incremental::Baseline,
+    /// Unchanged files that an earlier pass over this change found outdated.
+    pub stale: std::collections::BTreeSet<String>,
     scope: std::sync::Mutex<ScopeDecision>,
 }
 #[derive(Debug, Default)]
@@ -61,14 +64,31 @@ impl Incremental {
     pub fn new(
         changed: std::collections::BTreeSet<String>,
         removed: std::collections::BTreeSet<String>,
-        previous_surface: incremental::Surface,
+        previous: incremental::Baseline,
     ) -> Self {
         Self {
             changed,
             removed,
-            previous_surface,
+            previous,
+            stale: Default::default(),
             scope: Default::default(),
         }
+    }
+    /// The same change with more outdated files; its scope is decided anew.
+    pub fn with_stale(&self, stale: std::collections::BTreeSet<String>) -> Self {
+        Self {
+            stale: self.stale.union(&stale).cloned().collect(),
+            ..Self::new(
+                self.changed.clone(),
+                self.removed.clone(),
+                self.previous.clone(),
+            )
+        }
+    }
+    /// Changed files that the previous publication did not have.
+    pub fn added(&self) -> std::collections::BTreeSet<String> {
+        let is_new = |path: &&String| !self.previous.files.contains(*path);
+        self.changed.iter().filter(is_new).cloned().collect()
     }
     /// `None` means the plugin analyzed every body. A full decision always wins.
     pub fn record(&self, scope: Option<std::collections::BTreeSet<String>>) {
@@ -132,6 +152,24 @@ impl AnalysisOptions {
 /// `framework`, `framework_evidence` and optional `implemented_by`) for declarations.
 pub trait MemberSource {
     fn members(&self, declarations: &GraphSnapshot) -> Result<GraphSnapshot, String>;
+    /// See [`FrameworkPlugin::dependents`].
+    fn dependents(
+        &self,
+        _added: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        Default::default()
+    }
+    /// See [`FrameworkPlugin::needed_occurrences`].
+    fn needed_occurrences(&self, _chunk: &GraphSnapshot) -> OccurrenceIds {
+        OccurrenceIds::default()
+    }
+}
+
+/// Occurrence nodes and edges named by ID.
+#[derive(Debug, Default)]
+pub struct OccurrenceIds {
+    pub nodes: std::collections::BTreeSet<String>,
+    pub edges: std::collections::BTreeSet<String>,
 }
 
 pub trait LanguagePlugin: Send + Sync {
@@ -171,6 +209,19 @@ pub trait FrameworkPlugin: Send + Sync {
     ) -> Result<GraphSnapshot, String> {
         Ok(GraphSnapshot::default())
     }
+    /// Files whose facts may change because the `added` files now exist.
+    fn dependents(
+        &self,
+        _files: &[SourceFile],
+        _added: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        Default::default()
+    }
+    /// What `enrich` will read or change among the occurrences of `chunk` (whole analyzed
+    /// bodies). These stay in memory; the rest may be on disk by then.
+    fn needed_occurrences(&self, _chunk: &GraphSnapshot) -> OccurrenceIds {
+        OccurrenceIds::default()
+    }
     fn enrich(
         &self,
         files: &[SourceFile],
@@ -180,7 +231,7 @@ pub trait FrameworkPlugin: Send + Sync {
 }
 
 /// Edge kinds that state the effect of an occurrence site (dispatches are extra links).
-const EFFECT_KINDS: [&str; 7] = [
+pub(crate) const EFFECT_KINDS: [&str; 7] = [
     "calls",
     "reads",
     "writes",
@@ -203,6 +254,18 @@ pub fn sync_occurrence_resolution(graph: &mut GraphSnapshot) {
     for node in graph.nodes.iter_mut().filter(|n| n.kind.ends_with("_site")) {
         if let Some(resolution) = resolutions.get(&node.id) {
             node.metadata["resolution"] = resolution.clone();
+        }
+    }
+}
+
+/// Every node under an area carries its prefix (`metadata.area`), whatever the plugin.
+pub(crate) fn label_areas(graph: &mut GraphSnapshot, areas: &[crate::domain::Area]) {
+    if areas.is_empty() {
+        return;
+    }
+    for node in &mut graph.nodes {
+        if let Some(area) = crate::domain::area_of(areas, &node.span.path) {
+            node.metadata["area"] = serde_json::json!(area.prefix);
         }
     }
 }

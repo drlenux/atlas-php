@@ -5,7 +5,7 @@ use super::{
     tokens::{self, TokenKind},
     FlowHost,
 };
-use crate::domain::Node;
+use crate::{analyzer::incremental::LISTING, domain::Node};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -833,6 +833,9 @@ impl Scope<'_, '_> {
                     metadata["persist"] = json!("changed_only");
                     metadata["compare"] = json!("strict");
                 }
+                if self.lists_no_fields(member, &call.receiver_class) {
+                    metadata[LISTING] = json!(true);
+                }
                 if structured {
                     if let Some(open) = self.unit.pairs[expr.end - 1].filter(|o| *o < expr.end) {
                         metadata["callee"] = json!(clip_expr(self.unit.text(expr.start, open)));
@@ -1620,6 +1623,22 @@ impl Scope<'_, '_> {
         ) && self.extends_active_record(receiver_class)
     }
 
+    /// A call that writes every field of a model without known fields produces no field
+    /// facts. The mark on the call lets a later run find it once the model gets a field.
+    fn lists_no_fields(&self, member: &str, receiver_class: &str) -> bool {
+        matches!(
+            member.to_ascii_lowercase().as_str(),
+            "save" | "insert" | "upsert" | "load" | "loadmultiple" | "delete"
+        ) && {
+            let parts = class_parts(receiver_class);
+            let known = parts
+                .iter()
+                .filter_map(|part| self.project.classes.get(erase(part)));
+            let mut fields = known.map(|class| class.properties.len()).peekable();
+            fields.peek().is_some() && fields.all(|count| count == 0)
+        }
+    }
+
     fn extends_active_record(&self, class: &str) -> bool {
         const BASES: [&str; 2] = ["yii\\db\\ActiveRecord", "yii\\db\\BaseActiveRecord"];
         let mut seen = BTreeSet::new();
@@ -1710,7 +1729,7 @@ impl Scope<'_, '_> {
                 "resolution": if target.is_some() { "resolved" } else { "unresolved" },
                 "framework_evidence": evidence,
                 "call_expression": self.unit.text(call.start, call.end),
-                "mass_load": true,
+                (LISTING): true,
             });
             if write && self.records_dirty(member, receiver_class) {
                 meta["persist"] = json!("changed_only");
@@ -3221,6 +3240,10 @@ impl Scope<'_, '_> {
         };
         let (declared, annotated) = refine(&f.return_type, f.doc_return.as_deref());
         if !informative(&declared) {
+            self.project
+                .consulted
+                .borrow_mut()
+                .insert(target.to_owned());
             if let Some(inferred) = f.inferred_return.as_deref().filter(|ty| informative(ty)) {
                 return Typed::code(inferred.to_owned());
             }

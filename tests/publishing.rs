@@ -192,7 +192,6 @@ fn call_site_matching_excludes_direct_matches_and_keeps_duplicate_candidates_dis
 }
 
 #[test]
-#[ignore = "explicit large-graph performance regression; run separately"]
 fn moved_call_sites_publish_within_a_bounded_time() {
     use std::{
         sync::mpsc,

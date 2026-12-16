@@ -6,8 +6,9 @@
 use crate::domain::{Edge, Node};
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -25,8 +26,13 @@ impl GraphSpill {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("atlas-chunk-spill-{}-{nanos}", std::process::id()));
+        // The clock alone repeats when two analyses start together.
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-chunk-spill-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let nodes =
             BufWriter::new(File::create(dir.join("nodes.jsonl")).map_err(|e| e.to_string())?);
@@ -106,21 +112,6 @@ pub fn append_snapshot(dir: &Path, nodes: &[Node], edges: &[Edge]) -> Result<(),
     spill.append_nodes(nodes.iter().cloned())?;
     spill.append_edges(edges.iter().cloned())?;
     spill.flush()?;
-    Ok(())
-}
-
-/// Read spilled effects without materializing the occurrence graph in memory.
-pub fn visit_edges(
-    dir: &Path,
-    mut visit: impl FnMut(Edge) -> Result<(), String>,
-) -> Result<(), String> {
-    let file = File::open(dir.join("edges.jsonl")).map_err(|e| e.to_string())?;
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if !line.is_empty() {
-            visit(serde_json::from_str(&line).map_err(|e| e.to_string())?)?;
-        }
-    }
     Ok(())
 }
 

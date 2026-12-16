@@ -227,10 +227,11 @@ docker compose -f docker-compose.build.yml push atlas
 cargo run --locked -- plugins
 cargo run --locked -- migrate
 cargo run --locked -- index
+cargo run --locked -- check
 cargo run --locked -- serve
 ```
 
-`plugins` работает без БД и конфигурации проекта. Остальным командам нужны `ATLAS_DATABASE_URL`, `ATLAS_PROJECT_ROOT`, оба токена и доступная БД. `migrate` применяет схему; `index` выполняет один полный проход; `serve` запускает HTTP и watcher. Миграции также применяются при старте `index`, `serve` и `stdio`.
+`plugins` работает без БД и конфигурации проекта. Остальным командам нужны `ATLAS_DATABASE_URL`, `ATLAS_PROJECT_ROOT`, оба токена и доступная БД. `migrate` применяет схему; `index` выполняет один полный проход; `check` сравнивает граф после правок с полной пересборкой на временной копии проекта и не обращается к `ATLAS_DATABASE_URL`; `serve` запускает HTTP и watcher. Миграции также применяются при старте `index`, `serve` и `stdio`.
 
 Плагины `php`, `pgsql` и `yii2` зарегистрированы независимо. Новый язык реализует `LanguagePlugin`, фреймворк — `FrameworkPlugin`; регистрация находится в [src/plugins/mod.rs](src/plugins/mod.rs). Новый плагин требует сборки бинарника. Выбор уже встроенных плагинов задаётся в setup-файле. Полноценных анализаторов JavaScript, Go, Rust и Python пока нет; поиск URL в JS/HTML/Vue относится к Yii2-расширению. Контракт и границы SQL — [docs/plugins.md](docs/plugins.md), проверки — [docs/testing-native-pgsql.md](docs/testing-native-pgsql.md).
 

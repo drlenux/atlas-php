@@ -633,3 +633,31 @@ class MyBonusController extends Controller {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn relative_path_inside_a_view_starts_at_its_directory() {
+    let g = analyze(&[
+        ("vendor/yiisoft/yii2/base/Controller.php", YII),
+        (
+            "partner/views/verification/kyc.php",
+            "<?php\necho $this->render('./_steps', ['step' => 2]);\necho $this->render('parts/_item');\n",
+        ),
+        ("partner/views/verification/_steps.php", "<?php echo $step;\n"),
+        ("partner/views/verification/parts/_item.php", "<?php echo 1;\n"),
+        ("partner/views/parts/_item.php", "<?php echo 2;\n"),
+    ]);
+    let mut rendered: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == "renders")
+        .filter_map(|e| e.to.as_deref())
+        .collect();
+    rendered.sort();
+    assert_eq!(
+        rendered,
+        [
+            "view:partner/views/verification/_steps.php",
+            "view:partner/views/verification/parts/_item.php"
+        ]
+    );
+}

@@ -2,7 +2,7 @@
 //! when sources are unchanged and only framework enrich (or publish) was missing.
 //!
 //! Layout under `project/.atlas/checkpoint/`:
-//! - `meta.json` — language id + path→MD5 of the analyzed corpus
+//! - `meta.json` — format, language id + path→MD5 of the analyzed corpus
 //! - `nodes.jsonl` / `edges.jsonl` / `diagnostics.jsonl`
 
 use crate::domain::{Diagnostic, Edge, GraphSnapshot, Node};
@@ -18,9 +18,13 @@ const META: &str = "meta.json";
 const NODES: &str = "nodes.jsonl";
 const EDGES: &str = "edges.jsonl";
 const DIAGNOSTICS: &str = "diagnostics.jsonl";
+/// Raised when the analysis starts to record more: a graph saved earlier lacks it.
+const FORMAT: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Meta {
+    #[serde(default)]
+    format: u32,
     language: String,
     hashes: BTreeMap<String, String>,
 }
@@ -34,6 +38,7 @@ pub fn save(
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let meta = Meta {
+        format: FORMAT,
         language: language.into(),
         hashes: hashes.clone(),
     };
@@ -50,7 +55,7 @@ pub fn save(
     Ok(())
 }
 
-/// Restore when `meta` language/hashes match the current corpus; otherwise `Ok(None)`.
+/// Restore when `meta` format/language/hashes match the current corpus; otherwise `Ok(None)`.
 pub fn load(
     dir: &Path,
     language: &str,
@@ -62,7 +67,7 @@ pub fn load(
     }
     let raw = fs::read(&meta_path).map_err(|e| e.to_string())?;
     let meta: Meta = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    if meta.language != language || &meta.hashes != hashes {
+    if meta.format != FORMAT || meta.language != language || &meta.hashes != hashes {
         return Ok(None);
     }
     let nodes = read_jsonl::<Node>(dir.join(NODES))?;
@@ -166,6 +171,12 @@ mod tests {
         assert_eq!(loaded.nodes.len(), 1);
         assert_eq!(loaded.diagnostics.len(), 1);
         hashes.insert("a.php".into(), "bbb".into());
+        assert!(load(dir.path(), "php", &hashes).unwrap().is_none());
+        hashes.insert("a.php".into(), "aaa".into());
+        let meta = dir.path().join(META);
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("format");
+        fs::write(&meta, old.to_string()).unwrap();
         assert!(load(dir.path(), "php", &hashes).unwrap().is_none());
         clear(dir.path()).unwrap();
         assert!(load(dir.path(), "php", &BTreeMap::new()).unwrap().is_none());

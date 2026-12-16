@@ -434,6 +434,58 @@ fn build_declarations(
     Ok(())
 }
 
+/// Objects named in the SQL strings of several files are located at their first use in
+/// path order, whichever file was analyzed first.
+pub fn locate_objects(
+    uses: &crate::analyzer::shared::Uses,
+    nodes: &mut BTreeMap<String, Node>,
+    edges: &mut BTreeMap<String, Edge>,
+    options: &AnalysisOptions,
+) -> Result<(), String> {
+    let mut places: Vec<(&str, usize, &str)> = uses
+        .iter()
+        .flat_map(|(id, places)| {
+            places
+                .iter()
+                .map(move |(path, line)| (path.as_str(), *line, id.as_str()))
+        })
+        .collect();
+    places.sort();
+    let (mut objects, mut links) = (BTreeMap::new(), BTreeMap::new());
+    for (path, line, id) in places {
+        let Some((kind, qualified)) = id.split_once(':') else {
+            continue;
+        };
+        let Some((schema, name)) = qualified.split_once('.') else {
+            continue;
+        };
+        let schema = schema.to_owned();
+        match (kind, name.rsplit_once('.')) {
+            ("table", _) => {
+                let table = TableRef {
+                    schema,
+                    name: name.into(),
+                    effect: Effect::Read,
+                };
+                ensure_table(&table, path, line, options, &mut objects, &mut links)?;
+            }
+            ("column", Some((table, column))) => {
+                let column = ColumnRef {
+                    schema,
+                    table: table.into(),
+                    name: column.into(),
+                    effect: Effect::Read,
+                };
+                ensure_column(&column, path, line, options, &mut objects, &mut links)?;
+            }
+            _ => {}
+        }
+    }
+    nodes.extend(objects);
+    edges.extend(links);
+    Ok(())
+}
+
 fn ensure_schema(
     name: &str,
     unit: &syntax::Unit,

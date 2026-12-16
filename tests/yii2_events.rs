@@ -1,9 +1,11 @@
 //! Yii2 Event::on / $obj->on / off; trigger by EVENT_* or string literal.
 use code_atlas::{
-    analyzer::{AnalysisOptions, FrameworkPlugin, LanguagePlugin, SourceFile},
+    analyzer::{AnalysisOptions, SourceFile},
     domain::GraphSnapshot,
+    memory_budget::{MemoryBudget, Pressure},
 };
 
+/// Analysis that moves occurrences to disk after every batch.
 fn spilled_trigger_graph(pay: &str) -> GraphSnapshot {
     let files = [
         ("vendor/yiisoft/yii2/base/Component.php", YII),
@@ -14,40 +16,18 @@ fn spilled_trigger_graph(pay: &str) -> GraphSnapshot {
         path: path.into(),
         source: source.into(),
     });
-    let options = AnalysisOptions::default();
-    let mut graph = code_atlas::plugins::php::PhpLanguagePlugin
-        .analyze(&files, &options)
+    let options = AnalysisOptions {
+        memory: MemoryBudget {
+            forced: Some(Pressure::Critical),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut graph = code_atlas::plugins::registry()
+        .analyze(&files, &["php".into()], &["yii2".into()], &options)
         .unwrap();
-    let mut spill = code_atlas::graph_spill::GraphSpill::create().unwrap();
-    let mut kept_nodes = Vec::new();
-    let mut spilled_ids = std::collections::BTreeSet::new();
-    for node in graph.nodes.drain(..) {
-        if node.kind.ends_with("_site") {
-            spilled_ids.insert(node.id.clone());
-            spill.append_nodes([node]).unwrap();
-        } else {
-            kept_nodes.push(node);
-        }
-    }
-    graph.nodes = kept_nodes;
-    let mut kept_edges = Vec::new();
-    for edge in graph.edges.drain(..) {
-        if spilled_ids.contains(&edge.from)
-            || edge.to.as_ref().is_some_and(|to| spilled_ids.contains(to))
-        {
-            spill.append_edges([edge]).unwrap();
-        } else {
-            kept_edges.push(edge);
-        }
-    }
-    graph.edges = kept_edges;
-    let dir = spill.finish().unwrap();
-    graph.spill_dir = Some(dir.clone());
-    code_atlas::plugins::yii2::Yii2Plugin
-        .enrich(&files, &mut graph, &options)
-        .unwrap();
+    let dir = graph.spill_dir.take().expect("occurrences were spilled");
     std::fs::remove_dir_all(dir).unwrap();
-    graph.spill_dir = None;
     graph
 }
 
