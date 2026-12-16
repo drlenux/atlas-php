@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct AtlasService {
     repository: Box<dyn Repository>,
     progress: IndexingProgress,
+    /// Shown in `freshness`, so that an answer names the checkout it describes.
+    worktree: Option<String>,
 }
 
 /// Arguments for live source reads (`atlas_read`).
@@ -78,7 +80,14 @@ impl AtlasService {
         Self {
             repository,
             progress: IndexingProgress::default(),
+            worktree: None,
         }
+    }
+
+    /// Name the linked worktree this service answers for.
+    pub fn with_worktree(mut self, id: &str) -> Self {
+        self.worktree = Some(id.to_owned());
+        self
     }
 
     /// Stored markdown hashes, so an unchanged file is not sent to Ollama again.
@@ -158,25 +167,13 @@ impl AtlasService {
 
     /// Declarations and shared objects used to rebuild the incremental baseline after a restart.
     pub fn declaration_nodes(&mut self) -> Result<Vec<Node>> {
-        Ok(self
+        let shared = crate::analyzer::shared::OBJECTS;
+        // Selected by the store: these are a fraction of the graph's nodes.
+        let mut nodes = self
             .repository
-            .nodes()?
-            .into_iter()
-            .filter(|n| {
-                matches!(
-                    n.kind.as_str(),
-                    "class"
-                        | "interface"
-                        | "trait"
-                        | "enum"
-                        | "method"
-                        | "function"
-                        | "property"
-                        | "constant"
-                ) && n.metadata["closure"] != true
-                    || crate::analyzer::shared::OBJECTS.contains(&n.kind.as_str())
-            })
-            .collect())
+            .nodes_of_kinds(&[&DECLARATIONS, &shared[..]].concat())?;
+        nodes.retain(|n| shared.contains(&n.kind.as_str()) || n.metadata["closure"] != true);
+        Ok(nodes)
     }
 
     /// Edges that carry facts into another file (see `incremental::Baseline`).
@@ -1369,6 +1366,7 @@ impl AtlasService {
     pub fn freshness(&mut self) -> Result<Freshness> {
         let snapshot = self.progress.snapshot();
         Ok(Freshness {
+            worktree: self.worktree.clone(),
             indexed_at: self
                 .repository
                 .meta(INDEXED_AT)?
@@ -1653,6 +1651,16 @@ impl AtlasService {
     }
 }
 
+const DECLARATIONS: [&str; 8] = [
+    "class",
+    "interface",
+    "trait",
+    "enum",
+    "method",
+    "function",
+    "property",
+    "constant",
+];
 const INDEXED_AT: &str = "indexed_at";
 
 /// `L<line> <expression> → <target> [resolution]`; `⇒` marks a queue dispatch.

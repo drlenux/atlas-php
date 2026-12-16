@@ -83,6 +83,12 @@ areas:
   console: { paths: [console] }
   common: { paths: [common], shared: true }
 
+# Linked git worktrees (docs/worktrees.md). Each one gets its own graph on first use:
+# a copy of the main graph in PostgreSQL, so count the disk space. The longest unused
+# graph is removed when a new one does not fit. 0: worktrees have text search and reading only.
+worktrees:
+  max_graphs: 3             # 0..32
+
 # Markdown embeddings (separate from the PHP graph). Off by default.
 # When enabled, every *.md under the project is indexed, including vendor.
 # .git, .idea, .vscode, node_modules, target and .atlas are still skipped.

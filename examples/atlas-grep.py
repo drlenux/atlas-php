@@ -24,6 +24,10 @@ Differences from grep that remain:
   - `-c` over a directory omits files with 0 matches;
   - with `-r` and a single file operand, the filename is printed (BSD grep / ugrep); GNU grep 3.8 does not.
 
+Linked git worktrees of the project: the worktree of the first operand (or of the current
+directory) is searched, with the scope of the main checkout's `.atlas/setup.yaml`; `--nodes`
+asks for that worktree's graph.
+
 Atlas-only options:
   --area=NAME[,NAME]  limit to areas of .atlas/setup.yaml (an operand inside an area passes it itself)
   --include-vendor    search vendor/ too when the operand is the project root
@@ -90,6 +94,34 @@ def _project_root() -> Optional[Path]:
         return here.parent
     for directory in [Path.cwd(), *Path.cwd().parents]:
         if (directory / ".atlas").is_dir():
+            return directory
+    return None
+
+
+def _git_pointer(directory: Path) -> Optional[Path]:
+    """Target of a `.git` file (linked worktree or submodule); None for a directory."""
+    try:
+        text = (directory / ".git").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return (directory / text.partition("gitdir:")[2].strip()).resolve()
+
+
+def _is_linked(directory: Path) -> bool:
+    target = _git_pointer(directory)
+    return target is not None and target.parent.name == "worktrees"
+
+
+def _worktree_of(path: Path, root: Path) -> Optional[Path]:
+    """The linked worktree of the project at `root` that contains `path`."""
+    root = root.resolve()
+    own = _git_pointer(root)  # the project itself may be a linked worktree
+    common = own.parent.parent if own is not None and own.parent.name == "worktrees" else root / ".git"
+    path = path.resolve()
+    for directory in [path, *path.parents]:
+        if directory == root:
+            return None
+        if _is_linked(directory) and _git_pointer(directory).parent.parent == common:
             return directory
     return None
 
@@ -233,6 +265,7 @@ class Opts:
     areas: List[str] = field(default_factory=list)
     include_vendor: bool = False
     nodes: bool = False
+    worktree: Optional[str] = None  # Git's name of the linked worktree that is searched
 
 
 NO_ARG_SHORT = {
@@ -711,6 +744,9 @@ def local_files(root: Path, setup: Setup, operand: Operand, opts: Opts) -> Atlas
         for dirpath, dirnames, filenames in os.walk(base):
             rel_dir = os.path.relpath(dirpath, root)
             rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+            if rel_dir and ".git" in filenames and _is_linked(Path(dirpath)):
+                dirnames[:] = []  # another checkout of the same code
+                continue
             dirnames[:] = [
                 name
                 for name in dirnames
@@ -1018,6 +1054,8 @@ def _atlas_arguments(query: Query, opts: Opts, operand: Operand) -> dict:
     areas = opts.areas or ([operand.area] if operand.area else [])
     if areas:
         arguments["area"] = areas if len(areas) > 1 else areas[0]
+    if opts.worktree:
+        arguments["worktree"] = opts.worktree
     if opts.include_globs:
         arguments["path_glob"] = [g if g.startswith("*") else "*" + g for g in opts.include_globs]
     return arguments
@@ -1252,6 +1290,8 @@ def _print_nodes(query: Query, opts: Opts, operands: List[Operand], printer: Pri
     }
     if opts.areas:
         arguments["area"] = opts.areas
+    if opts.worktree:
+        arguments["worktree"] = opts.worktree
     lines: List[str] = []
     cursor = None
     for _ in range(20):
@@ -1364,7 +1404,12 @@ def run(opts: Opts, root: Path, setup: Setup) -> int:
             fallback_matched |= code == 0
             errors |= code > 1
     if opts.nodes:
-        _print_nodes(query, opts, operands, printer)
+        # The matches are already found: without Atlas only the nodes are missing.
+        try:
+            _print_nodes(query, opts, operands, printer)
+        except AtlasError as exc:
+            if not opts.no_messages:
+                print(f"atlas-grep: no graph nodes: {exc}", file=sys.stderr)
     printer.flush()
     matched = printer.matched or fallback_matched
     if opts.quiet and matched:
@@ -1536,13 +1581,23 @@ def run_structural(flags: AtlasFlags, opts: Opts, root: Path, setup: Setup) -> i
     return EXIT_ERROR if failed else EXIT_NO_MATCH
 
 
+def _searched_folder(opts: Opts, root: Path) -> Path:
+    """The checkout of the first operand, or of the current directory: `root` or its worktree."""
+    start = Path(opts.operands[0]) if opts.operands and opts.operands[0] != "-" else Path.cwd()
+    worktree = _worktree_of(start, root)
+    if worktree is None:
+        return root
+    opts.worktree = _git_pointer(worktree).name
+    return worktree
+
+
 def main_structural(grep_argv: List[str], flags: AtlasFlags, root: Optional[Path]) -> int:
     try:
         if root is None:
             raise AstError("no .atlas directory above the current one")
         setup = _load_setup(root)
         opts = _structural_opts(grep_argv, flags, setup)
-        return run_structural(flags, opts, root, setup)
+        return run_structural(flags, opts, _searched_folder(opts, root), setup)
     except AstError as exc:
         print(f"atlas-grep: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -1576,7 +1631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_ERROR
     opts.areas, opts.include_vendor, opts.nodes = flags.areas, flags.include_vendor, flags.nodes
     try:
-        return run(opts, root, setup)
+        return run(opts, _searched_folder(opts, root), setup)
     except Delegate as exc:
         _delegate(grep_argv, str(exc) if os.environ.get("ATLAS_GREP_DEBUG") else None, True)
     except AtlasError as exc:

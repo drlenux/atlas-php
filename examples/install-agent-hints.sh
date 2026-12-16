@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs the Code Atlas agent hints into a consumer project (never edits its code):
 #   .atlas/hooks/php-search-hint.sh   soft PreToolUse hook
+#   .atlas/hooks/atlas-worktree.py    adds the current git worktree to Atlas calls (Claude Code)
 #   .atlas/atlas-grep.py              grep CLI → local walk by setup.yaml (fallback: .atlas/grep.local)
 #   .atlas/grep.local                 symlink: system grep, or ast-grep for atlas-grep.py --ast/--rule
 #   .claude/skills/atlas-navigation/  navigation skill
@@ -65,6 +66,7 @@ fi
 
 install -d "$project/.atlas/hooks" "$project/.claude/skills" "$project/.cursor"
 install -m 0755 "$here/hooks/php-search-hint.sh" "$project/.atlas/hooks/php-search-hint.sh"
+install -m 0755 "$here/hooks/atlas-worktree.py" "$project/.atlas/hooks/atlas-worktree.py"
 install -m 0755 "$here/atlas-grep.py" "$project/.atlas/atlas-grep.py"
 if [[ -n "$target" ]]; then
   ln -sfn "$target" "$link"

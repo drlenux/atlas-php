@@ -14,6 +14,9 @@ use std::fmt::Write as _;
 
 pub fn index_line(freshness: &Freshness) -> String {
     let mut line = format!("# index state={}", freshness.state);
+    if let Some(worktree) = &freshness.worktree {
+        let _ = write!(line, " worktree={worktree}");
+    }
     if let Some(at) = freshness.indexed_at {
         let _ = write!(line, " indexed_at={at}");
     }
@@ -820,6 +823,7 @@ mod tests {
 
     fn fresh() -> Freshness {
         Freshness {
+            worktree: None,
             indexed_at: Some(1_794_291_574),
             state: "completed".into(),
             changes_pending: false,
@@ -887,6 +891,14 @@ mod tests {
         assert_eq!(
             index_line(&pending),
             "# index state=running indexed_at=1794291574 changes_pending pending=a.php,b.php"
+        );
+        let worktree = Freshness {
+            worktree: Some("feature".into()),
+            ..fresh()
+        };
+        assert_eq!(
+            index_line(&worktree),
+            "# index state=completed worktree=feature indexed_at=1794291574"
         );
     }
 

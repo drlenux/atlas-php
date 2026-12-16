@@ -143,6 +143,12 @@ volumes:
             self.assertEqual(atlas["environment"]["ATLAS_INDEX_WORKERS"], "4")
             self.assertEqual(float(atlas["cpus"]), 4)
 
+    def test_host_project_path_reaches_atlas_to_translate_worktrees(self):
+        for file in [ROOT / "docker-compose.yml", ROOT / "examples/compose.atlas.yml"]:
+            self.env["ATLAS_HOST_PROJECT_ROOT"] = str(self.project)
+            env = self.model(file)["services"]["atlas"]["environment"]
+            self.assertEqual(env.get("ATLAS_HOST_PROJECT_ROOT"), str(self.project))
+
     def test_foreign_postgres_password_cannot_configure_atlas(self):
         self.env.pop("ATLAS_POSTGRES_PASSWORD")
         result = self.compose(ROOT / "docker-compose.yml")

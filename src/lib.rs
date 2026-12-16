@@ -25,3 +25,6 @@ pub mod repository;
 pub mod service;
 pub mod service_pool;
 pub mod setup;
+pub mod worktree;
+pub mod worktree_graphs;
+pub mod worktree_store;

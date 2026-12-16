@@ -54,6 +54,11 @@ pub struct Config {
     pub ollama_model: String,
     /// Deployment wiring (`ATLAS_OLLAMA_URL`), not a project setting.
     pub ollama_url: String,
+    /// Graphs of linked worktrees kept at once; 0 leaves only their files.
+    pub max_worktree_graphs: usize,
+    /// Deployment wiring: host path of `project_root` (`ATLAS_HOST_PROJECT_ROOT`), used to
+    /// translate the paths Git and agents use. `None` outside a container.
+    pub host_project_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Config {
@@ -69,6 +74,8 @@ impl std::fmt::Debug for Config {
 
 /// Agent text hides name-only caller guesses unless `mcp.omit_resolutions` says otherwise.
 pub const DEFAULT_OMIT_RESOLUTIONS: [&str; 1] = ["name_only"];
+
+const MAX_WORKTREE_GRAPHS: usize = 32;
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
@@ -105,6 +112,15 @@ impl Config {
         config.mcp_hook = setup.mcp_hook(&project_root)?;
         if let Some(omit) = &setup.mcp.omit_resolutions {
             config.omit_resolutions = omit.clone();
+        }
+        if let Some(max) = setup.worktrees.max_graphs {
+            if max > MAX_WORKTREE_GRAPHS {
+                return Err(format!(
+                    "worktrees.max_graphs in {} must be in [0,{MAX_WORKTREE_GRAPHS}]",
+                    crate::setup::SETUP_PATH
+                ));
+            }
+            config.max_worktree_graphs = max;
         }
         if setup.ollama.enabled {
             let model = match setup.ollama.model.as_deref() {
@@ -261,6 +277,10 @@ impl Config {
             ollama_url: env
                 .get("ATLAS_OLLAMA_URL", "http://127.0.0.1:11434")
                 .to_owned(),
+            max_worktree_graphs: 3,
+            // Compose files use `.` for "next to this file": not a path to translate.
+            host_project_root: Some(PathBuf::from(env.get("ATLAS_HOST_PROJECT_ROOT", "")))
+                .filter(|path| path.is_absolute()),
         })
     }
 }

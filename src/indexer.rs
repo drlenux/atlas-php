@@ -30,6 +30,7 @@ pub struct IndexCoordinator {
     published: Option<Published>,
     last_scope: Option<BTreeSet<String>>,
     memory: MemoryBudget,
+    checkpoint_dir: Option<PathBuf>,
 }
 struct Published {
     files: FileHashes,
@@ -54,6 +55,9 @@ impl IndexCoordinator {
     pub fn with_plugins(config: Config, plugins: PluginRegistry) -> Self {
         Self {
             memory: MemoryBudget::from_limit_mb(config.memory_limit_mb),
+            checkpoint_dir: Some(crate::analysis_checkpoint::dir_for_project(
+                &config.project_root,
+            )),
             config,
             plugins,
             progress: IndexingProgress::default(),
@@ -66,6 +70,11 @@ impl IndexCoordinator {
     /// Replace the budget derived from the configuration.
     pub fn set_memory(&mut self, memory: MemoryBudget) {
         self.memory = memory;
+    }
+    /// Never write into the analyzed folder (a linked worktree has no `.atlas`).
+    pub fn without_checkpoint(mut self) -> Self {
+        self.checkpoint_dir = None;
+        self
     }
     pub fn with_log(mut self, log: AtlasLog) -> Self {
         self.log = log;
@@ -185,9 +194,7 @@ impl IndexCoordinator {
             areas: self.config.areas.clone(),
             log: self.log.clone(),
             memory: self.memory.clone(),
-            checkpoint_dir: Some(crate::analysis_checkpoint::dir_for_project(
-                &self.config.project_root,
-            )),
+            checkpoint_dir: self.checkpoint_dir.clone(),
             source_hashes: before.files.clone(),
         };
         let mut diagnostics = Vec::new();
@@ -439,9 +446,9 @@ impl IndexCoordinator {
             Ok(_) => {
                 self.published = Some(baseline);
                 self.last_scope = scope;
-                let _ = crate::analysis_checkpoint::clear(
-                    &crate::analysis_checkpoint::dir_for_project(&self.config.project_root),
-                );
+                if let Some(dir) = &self.checkpoint_dir {
+                    let _ = crate::analysis_checkpoint::clear(dir);
+                }
                 self.progress.complete();
                 memory_budget::trim_allocator();
             }
@@ -498,6 +505,31 @@ impl IndexCoordinator {
                 .map_err(|e| e.to_string())
         }
     }
+}
+
+/// Embeds changed Markdown files when document search is enabled.
+pub fn refresh_docs(service: &mut AtlasService, config: &Config) -> Result<(), String> {
+    if !config.ollama_enabled {
+        return Ok(());
+    }
+    let embedder = crate::docs::OllamaEmbedder::parse(&config.ollama_url, &config.ollama_model)?;
+    let stored = service
+        .document_hashes()
+        .map_err(|error| error.to_string())?;
+    let update = crate::docs::index_markdown(&config.project_root, &stored, &embedder)?;
+    service
+        .store_documents(&update.files, &update.remove)
+        .map_err(|error| error.to_string())?;
+    if update.report.embedded_files > 0 || update.report.removed > 0 {
+        eprintln!(
+            "docs: {} files, {} embedded, {} chunks, {} removed",
+            update.report.files,
+            update.report.embedded_files,
+            update.report.embedded_chunks,
+            update.report.removed
+        );
+    }
+    Ok(())
 }
 
 /// Keep facts published by this scope. Edge targets outside it may already be

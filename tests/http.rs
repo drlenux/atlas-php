@@ -47,6 +47,7 @@ fn config() -> HttpConfig {
         ollama_enabled: false,
         ollama_url: "http://127.0.0.1:11434".into(),
         ollama_model: "nomic-embed-text".into(),
+        worktrees: None,
     }
 }
 

@@ -2,13 +2,15 @@ use code_atlas::{
     config::Config,
     consistency::{self, CheckOptions},
     http::{self, HttpConfig, RpcReply},
-    indexer::IndexCoordinator,
+    indexer::{refresh_docs, IndexCoordinator},
     panic_guard,
     postgres::PostgresRepository,
     project::{discover, pending_paths, Debouncer},
     repository::Repository,
     service::AtlasService,
     service_pool::ServicePool,
+    worktree_graphs::{BuildGate, WorktreeGraphs},
+    worktree_store::PostgresWorktreeStore,
 };
 use std::{
     collections::BTreeMap,
@@ -64,33 +66,7 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
-    let http_config = HttpConfig {
-        agent_token: config.agent_token.clone(),
-        review_token: config.review_token.clone(),
-        allowed_origins: config.allowed_origins.clone(),
-        max_request_bytes: config.max_request_bytes,
-        max_context_nodes: config.max_context_nodes,
-        max_context_depth: config.max_context_depth,
-        project_root: config.project_root.clone(),
-        watch_dirs: config.watch_dirs.clone(),
-        excludes: config.excludes.clone(),
-        include_vendor: config.include_vendor,
-        declaration_paths: config.declaration_paths.clone(),
-        language_plugins: config.language_plugins.clone(),
-        framework_plugins: config.framework_plugins.clone(),
-        max_file_bytes: config.max_file_bytes,
-        grep_max_file_bytes: config.grep_max_file_bytes,
-        test_paths: config.test_paths.clone(),
-        grep_excludes: config.grep_excludes.clone(),
-        read_excludes: config.read_excludes.clone(),
-        areas: config.areas.clone(),
-        log: log.clone(),
-        mcp_hook: config.mcp_hook.clone(),
-        omit_resolutions: config.omit_resolutions.clone(),
-        ollama_enabled: config.ollama_enabled,
-        ollama_url: config.ollama_url.clone(),
-        ollama_model: config.ollama_model.clone(),
-    };
+    let mut http_config = HttpConfig::new(&config, log.clone());
     if mode == "stdio" {
         return stdio(&mut service, &http_config);
     }
@@ -122,9 +98,18 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             config.bind,
             pool.len()
         );
+        let gate = BuildGate::default();
+        let store = PostgresWorktreeStore::new(config.database_url.clone());
+        let worktrees = Arc::new(
+            WorktreeGraphs::new(config.clone(), Box::new(store))
+                .with_log(log.clone())
+                .with_main(gate.clone(), progress.clone()),
+        );
+        http_config.worktrees = Some(worktrees.clone());
         let app = http::router(pool, http_config);
         let stop = Arc::new(AtomicBool::new(false));
-        spawn_watcher(index_service, config, log, stop.clone());
+        spawn_worktrees(worktrees.clone(), config.poll_ms, stop.clone());
+        spawn_watcher(index_service, config, log, stop.clone(), gate, worktrees);
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown())
             .await;
@@ -202,11 +187,24 @@ fn stdio(
     Ok(())
 }
 
+fn spawn_worktrees(worktrees: Arc<WorktreeGraphs>, poll_ms: u64, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if let Err(panic) = panic_guard::run(|| worktrees.step()) {
+                eprintln!("worktrees: step panicked: {panic}");
+            }
+            thread::sleep(Duration::from_millis(poll_ms));
+        }
+    });
+}
+
 fn spawn_watcher(
     service: Arc<Mutex<AtlasService>>,
     config: Config,
     log: code_atlas::logging::AtlasLog,
     stop: Arc<AtomicBool>,
+    gate: BuildGate,
+    worktrees: Arc<WorktreeGraphs>,
 ) {
     let progress = panic_guard::lock(&service).indexing_progress();
     // The observer scans files independently of builds, so pending changes are
@@ -252,6 +250,7 @@ fn spawn_watcher(
                 // A reviewer's manual request (or a reset) runs a full rebuild.
                 let full = progress.take_reindex_request();
                 if full || changed {
+                    let _one_at_a_time = panic_guard::lock(&gate);
                     // Analysis runs outside the service lock; only publication is serialized.
                     let prepared = if full {
                         coordinator.prepare()?
@@ -262,6 +261,9 @@ fn spawn_watcher(
                     let report = coordinator.publish(&mut service, prepared)?;
                     indexed_now = true;
                     drop(service);
+                    if full {
+                        worktrees.discard_all();
+                    }
                     let files = coordinator.published_files().cloned();
                     if let Some(files) = &files {
                         progress.set_pending_paths(pending_paths(files, &signature));
@@ -299,31 +301,6 @@ fn spawn_watcher(
             thread::sleep(Duration::from_millis(config.poll_ms));
         }
     });
-}
-
-fn refresh_docs(service: &mut AtlasService, config: &Config) -> Result<(), String> {
-    if !config.ollama_enabled {
-        return Ok(());
-    }
-    let embedder =
-        code_atlas::docs::OllamaEmbedder::parse(&config.ollama_url, &config.ollama_model)?;
-    let stored = service
-        .document_hashes()
-        .map_err(|error| error.to_string())?;
-    let update = code_atlas::docs::index_markdown(&config.project_root, &stored, &embedder)?;
-    service
-        .store_documents(&update.files, &update.remove)
-        .map_err(|error| error.to_string())?;
-    if update.report.embedded_files > 0 || update.report.removed > 0 {
-        eprintln!(
-            "docs: {} files, {} embedded, {} chunks, {} removed",
-            update.report.files,
-            update.report.embedded_files,
-            update.report.embedded_chunks,
-            update.report.removed
-        );
-    }
-    Ok(())
 }
 
 /// Walk and embed outside the indexer lock; only the hash read and the write take it.

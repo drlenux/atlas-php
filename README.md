@@ -84,6 +84,7 @@ index:
 | `tests.paths` | `["tests/*", "*/tests/*", "*Test.php", "*Cest.php"]`: тесты скрыты от агентского поиска и списка вызывающих без `include_tests: true`. |
 | `mcp.max_context_nodes`, `mcp.max_context_depth` | `100`, `3`: верхние пределы запроса контекста. |
 | `mcp.max_request_bytes` | `1048576`: до 1 MiB на запрос. |
+| `worktrees.max_graphs` | `3`: сколько графов git worktree хранить одновременно; `0` оставляет поиск и чтение файлов. |
 | `areas` | По умолчанию пусто. Приложения по папкам, метки и фильтр `area`, контексты компонентов Yii2. |
 
 Общие исключения действуют для всех способов доступа. `index.exclude` оставляет файл доступным текстовому поиску; `grep.exclude` не убирает его из графа. Встроенно исключены `.git`, `.idea`, `.vscode`, `.agents`, `.codex`, `.claude`, `.atlas`, `node_modules`, `target`, файлы `.env` и `.env.*`. Символические ссылки не обходятся.
@@ -108,7 +109,7 @@ areas:
 | `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.3.6`. |
 | `ATLAS_DB_IMAGE` | PostgreSQL 17 с pgvector. Compose без ENV выбирает `pgvector/pgvector:pg17`. |
 | `ATLAS_POSTGRES_DB`, `ATLAS_POSTGRES_USER`, `ATLAS_POSTGRES_PASSWORD` | Настройки БД в Compose: `atlas`, `atlas`, обязательный пароль. Передаются также как `POSTGRES_*` и `PG*`. |
-| `ATLAS_HOST_PROJECT_ROOT`, `ATLAS_HOST_PORT` | Настройки Compose: каталог хоста (`.`) и порт (`8080`). |
+| `ATLAS_HOST_PROJECT_ROOT`, `ATLAS_HOST_PORT` | Настройки Compose: каталог хоста (`.`) и порт (`8080`). Абсолютный каталог нужен для [git worktree](docs/worktrees.md). |
 | `ATLAS_DATABASE_URL` | Подключение приложения к `atlas-db`: URI или libpq conninfo. В Compose по умолчанию `host=atlas-db connect_timeout=5`; `PGUSER`/`PGPASSWORD`/`PGDATABASE` задаются рядом. |
 | `ATLAS_PROJECT_ROOT`, `ATLAS_BIND` | Корень внутри процесса и адрес HTTP. Compose задаёт `/project` и `0.0.0.0:8080`; локальный bind по умолчанию `127.0.0.1:8080`. |
 | `ATLAS_AGENT_TOKEN`, `ATLAS_REVIEW_TOKEN` | Обязательные непустые разные токены MCP и reviewer API. |
@@ -138,7 +139,9 @@ Watcher опрашивает содержимое файлов и ждёт `debo
 
 ## Подключение MCP
 
-Настройка клиентов (Claude Code, Codex, Cursor) — [docs/mcp-clients.md](docs/mcp-clients.md).
+Настройка клиентов (Claude Code, Codex, Cursor) — [docs/mcp-clients.md](docs/mcp-clients.md). Расширение VS Code с токенами из `.atlas/.env` — [editors/vscode](editors/vscode/README.md).
+
+Агент, работающий в git worktree, получает граф этого worktree — [docs/worktrees.md](docs/worktrees.md).
 
 HTTP и stdio используют общий JSON-RPC адаптер с закреплённой версией `2025-11-25`. HTTP принимает один JSON-RPC объект на POST, возвращает JSON; уведомления получают HTTP 202. GET-поток SSE не реализован.
 
@@ -240,6 +243,7 @@ cargo run --locked -- serve
 ```sh
 cargo test --locked
 node --test web/model.test.mjs web/indexing.test.mjs web/explore.test.mjs
+npm --prefix editors/vscode test
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 python3 tests/compose_distribution.py
@@ -272,6 +276,7 @@ PHP-парсер структурный и ограниченный; это не
 | `src/http.rs`, `src/mcp_text.rs`, `src/grep_search.rs` | HTTP/MCP, компактная выдача, текстовый поиск и чтение. |
 | `src/progress.rs`, `src/diagnostics_log.rs` | Прогресс и диагностические логи. |
 | `web/` | Встроенный интерфейс и тесты его моделей. |
+| `editors/vscode/` | Расширение VS Code: подключение из `.atlas/.env`, навигация, MCP. |
 | `tests/`, `examples/`, `scripts/` | Поведенческие проверки, примеры, профилирование и агентский benchmark. |
 | `Dockerfile`, `docker/`, `docker-compose*.yml` | Сборка образа, совместный lifecycle Atlas/PostgreSQL и установка. |
 | `openspec/changes/` | Дизайн, предлагаемые изменения, сценарии, задачи и свидетельства проверок. |

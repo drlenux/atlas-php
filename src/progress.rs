@@ -239,6 +239,15 @@ impl IndexingProgress {
         std::mem::take(&mut state.snapshot.reindex_queued)
     }
 
+    /// Nobody watches the files any more: the graph is as of its last publication.
+    pub fn wait(&self) {
+        self.change(false, |state| {
+            state.snapshot.state = "waiting";
+            state.snapshot.changes_pending = false;
+            state.snapshot.pending_paths.clear();
+        });
+    }
+
     pub fn complete(&self) {
         self.stop("completed", None);
     }

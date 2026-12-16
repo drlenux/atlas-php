@@ -1,13 +1,14 @@
 # Подключение Code Atlas к агенту (Claude Code / Cursor)
 
 Проблема: агент «без указаний» берёт `grep`/`rg` по `*.php` и не вызывает Atlas, даже когда
-в `CLAUDE.md` написано «mandatory». Текст не работает — нужна конфигурация. Три слоя,
+в `CLAUDE.md` написано «mandatory». Текст не работает — нужна конфигурация. Четыре слоя,
 ни один не блокирует работу по умолчанию:
 
 | Слой | Где | Что делает |
 |---|---|---|
 | MCP `instructions` + описания `atlas_search/outline/grep` | сервер Atlas (`src/http.rs`) | Клиент без `CLAUDE.md` получает правило «Atlas вместо shell grep по PHP» при `initialize` и в `tools/list` |
 | Soft-хук `hooks/php-search-hint.sh` | проект, `.atlas/hooks/` | На Bash/Grep по PHP добавляет подсказку агенту; режим `block` включается явно |
+| Хук `hooks/atlas-worktree.py` | проект, `.atlas/hooks/` | Claude Code в git worktree: добавляет его папку в вызовы Atlas ([docs/worktrees.md](../docs/worktrees.md)) |
 | Skill `skills/atlas-navigation/` | проект, `.claude/skills/` | Чеклисты: `called_by` с аргументами и `guards`, чтение тела экшена |
 
 ## Одной командой (slotor)
@@ -25,7 +26,7 @@ examples/install-agent-hints.sh --search=ast-grep /path/to/slotor   # grep.local
 
 ## Вручную
 
-1. `cp examples/hooks/php-search-hint.sh <slotor>/.atlas/hooks/ && chmod +x <slotor>/.atlas/hooks/php-search-hint.sh`
+1. `cp examples/hooks/{php-search-hint.sh,atlas-worktree.py} <slotor>/.atlas/hooks/ && chmod +x <slotor>/.atlas/hooks/*`
 2. `cp examples/atlas-grep.py <slotor>/.atlas/ && chmod +x <slotor>/.atlas/atlas-grep.py` —
    grep-совместимый CLI: локальный обход по `.atlas/setup.yaml` (быстро); MCP только для
    `--nodes` или `ATLAS_GREP_REMOTE=1`. Неподдерживаемые флаги → system grep.

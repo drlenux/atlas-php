@@ -56,6 +56,15 @@ pub struct SetupFile {
     /// Markdown embeddings. Off unless `enabled` is true. The Ollama URL stays in the environment.
     #[serde(default)]
     pub ollama: OllamaSection,
+    #[serde(default)]
+    pub worktrees: WorktreesSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreesSection {
+    /// Graphs of linked worktrees kept at once (0–32). Default 3.
+    pub max_graphs: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]

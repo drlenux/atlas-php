@@ -10,6 +10,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "mcp__atlas__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(dirname \"$(git -C \"$CLAUDE_PROJECT_DIR\" rev-parse --path-format=absolute --git-common-dir)\")\"/.atlas/hooks/atlas-worktree.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

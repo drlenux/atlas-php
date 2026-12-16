@@ -9,6 +9,10 @@ pub trait Repository: Send {
     fn rollback(&mut self) -> Result<()>;
     fn nodes(&mut self) -> Result<Vec<Node>>;
     fn edges(&mut self) -> Result<Vec<Edge>>;
+    fn nodes_of_kinds(&mut self, kinds: &[&str]) -> Result<Vec<Node>> {
+        let nodes = self.nodes()?.into_iter();
+        Ok(nodes.filter(|n| kinds.contains(&n.kind.as_str())).collect())
+    }
     fn edges_of_kind(&mut self, kind: &str) -> Result<Vec<Edge>> {
         let edges = self.edges()?.into_iter();
         Ok(edges.filter(|e| e.kind == kind).collect())

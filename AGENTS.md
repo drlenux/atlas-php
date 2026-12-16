@@ -12,9 +12,11 @@ This workspace contains a Rust Code Atlas service, native Rust PHP and Yii2 plug
 - `openspec/changes/archive/`: completed changes retained for reference.
 - `.agents/skills/`: generated Codex workflow skills after successful tool initialization.
 - `src/`: Rust domain, Service Layer, PostgreSQL, HTTP/MCP, ENV, watcher/indexer.
+- `src/worktree.rs`, `src/worktree_graphs.rs`, `src/worktree_store.rs`: linked git worktrees, lifecycle of their graphs, one PostgreSQL schema per graph; user guide in `docs/worktrees.md`.
 - `src/analyzer/`: language-neutral LanguagePlugin/FrameworkPlugin contracts and registry.
 - `src/plugins/php/`: native PHP language analysis; `src/plugins/pgsql/`: SQL/pgsql DDL files and DML outline shared with SQL-in-PHP; `src/plugins/yii2/`: separate native framework enrichment. No analyzed-language runtime or project autoloader may be invoked.
 - `migrations/`: PostgreSQL schema; `web/`: shipped HTML/CSS/JS interface.
+- `editors/vscode/`: VS Code extension in plain CommonJS without a build step; `lib/` does not import `vscode`. Connection comes from the consumer's `.atlas/.env`; agents never receive the reviewer token.
 - `tests/`: behavior, HTTP, Git, indexing and integration tests; `docs/testing-*.md`: TDD evidence.
 - `Dockerfile`, `docker/`: complete image and lifecycle; `docker-compose.yml` consumes ATLAS_IMAGE without building.
 - `docker-compose.build.yml`: publisher-only build/push; `examples/compose.atlas.yml`: standalone consumer fragment.
@@ -35,6 +37,7 @@ Run commands from the workspace root. OpenSpec 1.13.1 was available during initi
 
 - `cargo test --locked`: Rust behavior, native PHP/Yii and in-process integration tests; no PHP interpreter, Composer or Git provenance.
 - `node --test web/model.test.mjs web/indexing.test.mjs web/explore.test.mjs`: dashboard, indexing polling and code-explorer model tests.
+- `npm --prefix editors/vscode test`: VS Code extension models and requests; `npm --prefix editors/vscode run test:host` runs it in a real VS Code (opens a window); `run package` builds the `.vsix`.
 - `cargo test --locked --test native_runtime`: empty-PATH analysis and runtime packaging checks.
 - `cargo run --locked -- plugins`: list independently registered native language/framework plugins without DB.
 - `ATLAS_TEST_DATABASE_URL='<disposable database>' cargo test --locked --test core_postgres -- --ignored --test-threads=1`: explicit real PostgreSQL integration checks.

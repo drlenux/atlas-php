@@ -49,6 +49,8 @@ impl Drop for SqlResult {
 pub struct PostgresRepository {
     connection: NonNull<PgConn>,
     transaction: bool,
+    /// Set for a worktree graph, which lives outside the default schema.
+    schema: Option<String>,
 }
 // The owned connection is moved between threads, never concurrently accessed. All API
 // operations require &mut self, and the service serializes access. libpq supports this.
@@ -68,6 +70,7 @@ impl PostgresRepository {
         let repo = Self {
             connection,
             transaction: false,
+            schema: None,
         };
         if unsafe { PQstatus(pointer) } != 0 {
             return Err(AtlasError::storage(format!(
@@ -80,21 +83,53 @@ impl PostgresRepository {
 
     pub fn migrate(&mut self) -> Result<()> {
         self.execute_static("BEGIN")?;
+        if let Err(error) = self.run_migrations() {
+            let _ = self.execute_static("ROLLBACK");
+            return Err(error);
+        }
+        self.execute_static("COMMIT")
+    }
+
+    /// Runs every migration in the current transaction and schema.
+    pub(crate) fn run_migrations(&mut self) -> Result<()> {
         for migration in [
             include_str!("../migrations/001_atlas.sql"),
             include_str!("../migrations/002_atlas_meta.sql"),
             include_str!("../migrations/003_atlas_source_files.sql"),
             include_str!("../migrations/004_atlas_docs.sql"),
+            include_str!("../migrations/005_atlas_worktrees.sql"),
         ] {
-            if let Err(error) = self.execute_static(migration) {
-                let _ = self.execute_static("ROLLBACK");
-                return Err(error);
-            }
+            self.execute_static(migration)?;
         }
-        self.execute_static("COMMIT")
+        Ok(())
     }
 
-    fn execute_static(&mut self, sql: &str) -> Result<()> {
+    /// Points every later query at the tables of `schema`, an identifier.
+    pub(crate) fn use_schema(&mut self, schema: &str) -> Result<()> {
+        self.execute_static(&format!("SET search_path TO {schema}, public"))?;
+        self.schema = Some(schema.to_owned());
+        Ok(())
+    }
+
+    /// Serializes writers of one graph. A removed worktree schema would leave `public`, the
+    /// main graph, as the first one in the path: refuse to write there.
+    fn lock_writers(&mut self) -> Result<()> {
+        let Some(schema) = self.schema.clone() else {
+            self.query("SELECT pg_advisory_xact_lock(714032196)", &[])?;
+            return Ok(());
+        };
+        self.query(
+            "SELECT pg_advisory_xact_lock(714032196, hashtext($1))",
+            &[&schema],
+        )?;
+        let current = self.query("SELECT current_schema()::text", &[])?;
+        if current.first().and_then(|row| row.first()) != Some(&Some(schema)) {
+            return Err(AtlasError::storage("worktree graph was removed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute_static(&mut self, sql: &str) -> Result<()> {
         let query = cstring(sql)?;
         let pointer = unsafe { PQexec(self.connection.as_ptr(), query.as_ptr()) };
         self.check_result(pointer)?;
@@ -116,7 +151,7 @@ impl PostgresRepository {
         Ok(result)
     }
 
-    fn query(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
+    pub(crate) fn query(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
         let query = cstring(sql)?;
         let values: Vec<_> = params.iter().map(|p| cstring(p)).collect::<Result<_>>()?;
         let pointers: Vec<_> = values.iter().map(|s| s.as_ptr()).collect();
@@ -292,7 +327,7 @@ impl Repository for PostgresRepository {
         self.execute_static("BEGIN")?;
         // All application writers acquire the same transaction-scoped lock. The service
         // checks expected_revision after the lock, including across separate processes.
-        if let Err(error) = self.query("SELECT pg_advisory_xact_lock(714032196)", &[]) {
+        if let Err(error) = self.lock_writers() {
             let _ = self.execute_static("ROLLBACK");
             return Err(error);
         }
@@ -311,6 +346,12 @@ impl Repository for PostgresRepository {
     }
     fn nodes(&mut self) -> Result<Vec<Node>> {
         self.objects("SELECT data FROM atlas_nodes", &[])
+    }
+    fn nodes_of_kinds(&mut self, kinds: &[&str]) -> Result<Vec<Node>> {
+        self.objects(
+            "SELECT data FROM atlas_nodes WHERE data->>'kind'=ANY(string_to_array($1,','))",
+            &[&kinds.join(",")],
+        )
     }
     fn edges(&mut self) -> Result<Vec<Edge>> {
         self.objects("SELECT data FROM atlas_edges", &[])

@@ -42,6 +42,8 @@ services:
         condition: service_healthy
     environment:
       ATLAS_PROJECT_ROOT: /project
+      # An absolute path lets Atlas match the host paths of git worktrees (docs/worktrees.md).
+      ATLAS_HOST_PROJECT_ROOT: ${ATLAS_HOST_PROJECT_ROOT:-.}
       ATLAS_BIND: 0.0.0.0:8080
       ATLAS_DATABASE_URL: ${ATLAS_DATABASE_URL:-host=atlas-db connect_timeout=5}
       PGUSER: ${ATLAS_POSTGRES_USER:-atlas}

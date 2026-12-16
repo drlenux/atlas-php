@@ -373,3 +373,33 @@ fn markdown_embeddings_stay_off_until_setup_enables_ollama() {
     let error = Config::from_map(&values).unwrap_err();
     assert!(error.contains("ATLAS_OLLAMA_URL"), "{error}");
 }
+
+#[test]
+fn worktree_graphs_are_limited_by_the_setup_file() {
+    let max = |setup: &str| {
+        Config::from_map(&project_with_setup(setup)).map(|config| config.max_worktree_graphs)
+    };
+    assert_eq!(max("version: 1\n"), Ok(3), "default");
+    assert_eq!(max("version: 1\nworktrees: { max_graphs: 0 }\n"), Ok(0));
+    assert_eq!(max("version: 1\nworktrees: { max_graphs: 32 }\n"), Ok(32));
+    let error = max("version: 1\nworktrees: { max_graphs: 33 }\n").unwrap_err();
+    assert!(error.contains("worktrees.max_graphs"), "{error}");
+    let error = max("version: 1\nworktrees: { graphs: 1 }\n").unwrap_err();
+    assert!(error.contains("graphs"), "{error}");
+}
+
+#[test]
+fn only_an_absolute_host_path_is_used_for_translation() {
+    let host_root = |value: &str| {
+        let mut values = settings();
+        values.insert("ATLAS_HOST_PROJECT_ROOT".into(), value.into());
+        Config::from_map(&values).unwrap().host_project_root
+    };
+    assert_eq!(host_root("/home/me/app"), Some("/home/me/app".into()));
+    assert_eq!(host_root("."), None, "the Compose default");
+    assert_eq!(host_root(""), None);
+    assert_eq!(
+        Config::from_map(&settings()).unwrap().host_project_root,
+        None
+    );
+}

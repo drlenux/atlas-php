@@ -290,6 +290,9 @@ pub struct Outline {
 /// How current the atlas is: last successful publication and pending file changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freshness {
+    /// The linked worktree that answered; `None` for the main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// UTC seconds of the last successful publication; `None` before the first one.
     pub indexed_at: Option<i64>,
     pub state: String,

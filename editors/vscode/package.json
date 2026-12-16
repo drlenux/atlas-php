@@ -1,0 +1,65 @@
+{
+  "name": "code-atlas",
+  "displayName": "Code Atlas",
+  "description": "Граф кода Atlas в редакторе: поиск, использования, состояние индексации и MCP. Адрес и токены — из .atlas/.env.",
+  "version": "0.1.0",
+  "publisher": "drlenux",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.101.0" },
+  "categories": ["Programming Languages", "Other"],
+  "main": "./extension.js",
+  "activationEvents": [
+    "workspaceContains:.atlas/.env",
+    "workspaceContains:.atlas/setup.yaml"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Адрес сервера берётся из .atlas/.env открытой папки."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      { "command": "codeAtlas.menu", "category": "Atlas", "title": "Меню" },
+      { "command": "codeAtlas.findEntity", "category": "Atlas", "title": "Найти сущность", "icon": "$(search)" },
+      { "command": "codeAtlas.findUsages", "category": "Atlas", "title": "Найти использования" },
+      { "command": "codeAtlas.reindex", "category": "Atlas", "title": "Переиндексировать проект", "icon": "$(sync)" },
+      { "command": "codeAtlas.openWeb", "category": "Atlas", "title": "Открыть веб-интерфейс" },
+      { "command": "codeAtlas.openEnv", "category": "Atlas", "title": "Открыть или создать .atlas/.env" }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "codeAtlas.findUsages",
+          "when": "codeAtlas.connected && editorLangId == php",
+          "group": "navigation@9"
+        }
+      ]
+    },
+    "mcpServerDefinitionProviders": [
+      { "id": "codeAtlas.mcp", "label": "Code Atlas" }
+    ],
+    "configuration": {
+      "title": "Code Atlas",
+      "properties": {
+        "codeAtlas.mcp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Подключать MCP-сервер Atlas к агентам VS Code с ATLAS_AGENT_TOKEN из .atlas/.env."
+        },
+        "codeAtlas.terminal.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Передавать `ATLAS_AGENT_TOKEN`, `ATLAS_HOST_PORT` и `ATLAS_URL` из `.atlas/.env` в новые терминалы VS Code, чтобы `.mcp.json` с `${ATLAS_AGENT_TOKEN}` работал без ручного экспорта."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:host": "node test/host/run.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository"
+  }
+}

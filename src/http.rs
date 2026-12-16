@@ -9,6 +9,8 @@ use crate::{
     project::SourceWalk,
     service::{AtlasService, SupplementRequest},
     service_pool::ServicePool,
+    worktree::Selection,
+    worktree_graphs::WorktreeGraphs,
 };
 use axum::{
     body::Bytes,
@@ -37,6 +39,10 @@ pub const MCP_VERSION: &str = "2025-11-25";
 
 /// Sent on `initialize`: the only guidance a client has when the project ships no CLAUDE.md/skill.
 const MCP_INSTRUCTIONS: &str = "Code Atlas is the code graph of this PHP/Yii2 project. USE IT FIRST, instead of shell grep/rg/sed/find and instead of reading whole *.php files: atlas_search finds a symbol, atlas_outline shows a class/method (members, calls, called_by), atlas_grep is full-text search over live sources, atlas_read reads a narrow slice. Call Atlas before shell grep for any PHP question: who calls X, where a field is written, which SQL/view touches it, where a REQ-ID or string is. Shell grep stays for JS/CSS/translations/git history only.\nCallers: atlas_outline sections:[\"called_by\"] lists every direct caller with call arguments (expression) and guards:[...] (nearest early-exit checks before the call). Read each caller across all areas with atlas_read: the graph shows the call, not the neighbouring checks in the same action. Empty called_by is not proof of unused code: confirm with atlas_grep. atlas_context direction in = callers tree.\nResults are grep-style text, not JSON. Lines may carry an [area] label (application folder from .atlas/setup.yaml); area:\"admin\" limits search, grep, outline callers and callers trees. atlas_batch runs up to 10 read-only calls at once (each call needs arguments:{...}). atlas_search withGrep adds source lines atlas missed. Tests are excluded unless include_tests. Graph resolution is not proof of unused code. Returned context is measured as delivery, not actual agent usage. atlas_docs is the vector tool for Markdown questions (README, specs, vendor docs): call it with the question text, then read a hit further with atlas_read path and around_line. PHP symbols, callers, writes and SQL stay on atlas_search, atlas_outline and atlas_grep. path_prefix limits the folder. Vendor markdown is left out unless include_vendor. # docs disabled means ollama.enabled is off.";
+/// Added when the server knows the project's worktrees.
+const WORKTREE_INSTRUCTIONS: &str = "\nWorktrees: without `worktree` every answer describes the main checkout. If you work in a linked git worktree (its .git is a file), pass worktree: its folder name, branch or your absolute working directory, on every call; for atlas_batch next to `calls`. `# index … worktree=NAME` confirms it. The first call prepares the graph; until then atlas_grep and atlas_read by path already answer from the worktree's files.";
+/// Client-wide default for the `worktree` argument.
+const WORKTREE_HEADER: &str = "x-atlas-worktree";
 static DELIVERY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -77,6 +83,41 @@ pub struct HttpConfig {
     pub ollama_enabled: bool,
     pub ollama_url: String,
     pub ollama_model: String,
+    /// Linked worktrees (`worktree` argument); `None` in stdio mode, which has no watcher.
+    pub worktrees: Option<Arc<WorktreeGraphs>>,
+}
+
+impl HttpConfig {
+    pub fn new(config: &crate::config::Config, log: crate::logging::AtlasLog) -> Self {
+        Self {
+            agent_token: config.agent_token.clone(),
+            review_token: config.review_token.clone(),
+            allowed_origins: config.allowed_origins.clone(),
+            max_request_bytes: config.max_request_bytes,
+            max_context_nodes: config.max_context_nodes,
+            max_context_depth: config.max_context_depth,
+            project_root: config.project_root.clone(),
+            watch_dirs: config.watch_dirs.clone(),
+            excludes: config.excludes.clone(),
+            include_vendor: config.include_vendor,
+            declaration_paths: config.declaration_paths.clone(),
+            language_plugins: config.language_plugins.clone(),
+            framework_plugins: config.framework_plugins.clone(),
+            max_file_bytes: config.max_file_bytes,
+            grep_max_file_bytes: config.grep_max_file_bytes,
+            test_paths: config.test_paths.clone(),
+            grep_excludes: config.grep_excludes.clone(),
+            read_excludes: config.read_excludes.clone(),
+            areas: config.areas.clone(),
+            log,
+            mcp_hook: config.mcp_hook.clone(),
+            omit_resolutions: config.omit_resolutions.clone(),
+            ollama_enabled: config.ollama_enabled,
+            ollama_url: config.ollama_url.clone(),
+            ollama_model: config.ollama_model.clone(),
+            worktrees: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -212,7 +253,14 @@ async fn reset_atlas(
         )));
     }
     let progress = state.progress.clone();
-    service_call(state, |service| service.reset()).await?;
+    let worktrees = state.config.worktrees.clone();
+    service_call(state, move |service| {
+        if let Some(worktrees) = worktrees {
+            worktrees.discard_all();
+        }
+        service.reset()
+    })
+    .await?;
     progress.request_reindex();
     Ok(Json(json!({
         "reset": true,
@@ -698,16 +746,106 @@ async fn mcp(State(state): State<HttpState>, headers: HeaderMap, bytes: Bytes) -
         )
             .into_response();
     }
-    let config = state.config.clone();
-    match service_call(state, move |service| {
-        Ok(dispatch_rpc(service, parsed, &config))
-    })
-    .await
-    {
-        Ok(RpcReply::Response(value)) => Json(value).into_response(),
-        Ok(RpcReply::Notification) => StatusCode::ACCEPTED.into_response(),
-        Err(error) => error.into_response(),
+    let header = headers
+        .get(WORKTREE_HEADER)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_owned());
+    // A panic ends this request only; the slot is released without poisoning the pool.
+    let reply = tokio::task::spawn_blocking(move || {
+        panic_guard::run(|| answer(&state, parsed, header.as_deref()))
+    });
+    match reply.await {
+        Ok(Ok(RpcReply::Response(value))) => Json(value).into_response(),
+        Ok(Ok(RpcReply::Notification)) => StatusCode::ACCEPTED.into_response(),
+        _ => ApiError(AtlasError::storage("Service task failed")).into_response(),
     }
+}
+
+/// Routes a request to the checkout it names.
+fn answer(state: &HttpState, request: Value, header: Option<&str>) -> RpcReply {
+    let config = &state.config;
+    let on_main = |request| {
+        logged(config, request, |request| {
+            dispatch_rpc_body(&mut state.service.lock(), request, config)
+        })
+    };
+    let (Some(graphs), Some(call)) = (&config.worktrees, ToolCall::of(&request)) else {
+        return on_main(request);
+    };
+    let Some(given) = call.worktree().or(header).filter(|given| !given.is_empty()) else {
+        return on_main(request);
+    };
+    let worktree = match graphs.select(given) {
+        Ok(Selection::Main) => return on_main(request),
+        Ok(Selection::Worktree(_)) if call.name == "atlas_correct" => {
+            return refuse(config, request, "atlas_correct works in the main checkout only: a worktree's graph is removed together with the worktree".into());
+        }
+        Ok(Selection::Worktree(worktree)) => worktree,
+        Err(message) => return refuse(config, request, message),
+    };
+    let needs_graph = needs_graph(call.name, call.arguments);
+    // Settings of the main checkout, files of the worktree.
+    let own = HttpConfig {
+        project_root: worktree.root.clone().unwrap_or_default(),
+        ..config.clone()
+    };
+    let act = |service: &mut AtlasService| {
+        logged(config, request.clone(), |request| {
+            dispatch_rpc_body(service, request, &own)
+        })
+    };
+    if needs_graph {
+        match graphs.with_graph(&worktree, act) {
+            Ok(reply) => reply,
+            Err(message) => refuse(config, request, message),
+        }
+    } else {
+        graphs.with_files(&worktree, act)
+    }
+}
+
+/// A `tools/call` request that expects an answer.
+struct ToolCall<'a> {
+    name: &'a str,
+    arguments: &'a Value,
+}
+
+impl<'a> ToolCall<'a> {
+    fn of(request: &'a Value) -> Option<Self> {
+        request.get("id")?;
+        (request.get("method")? == "tools/call").then_some(())?;
+        let params = request.get("params")?;
+        Some(Self {
+            name: params.get("name")?.as_str()?,
+            arguments: params.get("arguments").unwrap_or(&Value::Null),
+        })
+    }
+
+    fn worktree(&self) -> Option<&'a str> {
+        self.arguments.get("worktree")?.as_str()
+    }
+}
+
+/// Live-file tools answer from a worktree before its graph exists.
+fn needs_graph(tool: &str, arguments: &Value) -> bool {
+    match tool {
+        "atlas_grep" => false,
+        "atlas_read" => arguments.get("entity_id").is_some_and(|id| !id.is_null()),
+        "atlas_batch" => arguments
+            .get("calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|call| normalize_batch_call(call.clone()).ok())
+            .any(|(tool, arguments)| needs_graph(&tool, &arguments)),
+        _ => true,
+    }
+}
+
+/// A failed tool call that never reached a service.
+fn refuse(config: &HttpConfig, request: Value, message: String) -> RpcReply {
+    logged(config, request, |request| {
+        RpcReply::Response(json!({"jsonrpc":"2.0","id":request["id"],"result":tool_error(message)}))
+    })
 }
 
 /// Shared JSON-RPC adapter for HTTP and a newline-delimited stdio transport.
@@ -717,11 +855,25 @@ pub enum RpcReply {
     Notification,
 }
 
+/// The stdio entry point: it has no watcher, so it knows only the main checkout.
 pub fn dispatch_rpc(service: &mut AtlasService, request: Value, config: &HttpConfig) -> RpcReply {
+    if ToolCall::of(&request).is_some_and(|call| call.worktree().is_some()) {
+        return refuse(
+            config,
+            request,
+            "worktrees are available over the HTTP transport only".into(),
+        );
+    }
+    logged(config, request, |request| {
+        dispatch_rpc_body(service, request, config)
+    })
+}
+
+fn logged(config: &HttpConfig, request: Value, answer: impl FnOnce(Value) -> RpcReply) -> RpcReply {
     if config.log.requests_enabled() {
         config.log.request("mcp", &request.to_string());
     }
-    let reply = dispatch_rpc_body(service, request, config);
+    let reply = answer(request);
     if config.log.responses_enabled() {
         match &reply {
             RpcReply::Response(value) => config.log.response("mcp", &value.to_string()),
@@ -760,7 +912,7 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
             {
                 return RpcReply::Response(rpc_error(id, -32602, "protocolVersion is required"));
             }
-            json!({"protocolVersion":MCP_VERSION,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"code-atlas","version":env!("CARGO_PKG_VERSION")},"instructions":MCP_INSTRUCTIONS})
+            json!({"protocolVersion":MCP_VERSION,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"code-atlas","version":env!("CARGO_PKG_VERSION")},"instructions":instructions(config)})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":tool_definitions(config)}),
@@ -769,10 +921,20 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
                 Some(name) => name,
                 None => return RpcReply::Response(rpc_error(id, -32602, "Tool name is required")),
             };
-            let arguments = params
+            let mut arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            // Already applied: it selected the service and the project root.
+            match arguments
+                .as_object_mut()
+                .and_then(|arguments| arguments.remove("worktree"))
+            {
+                None | Some(Value::Null | Value::String(_)) => {}
+                Some(_) => {
+                    return RpcReply::Response(rpc_error(id, -32602, "worktree must be a string"))
+                }
+            }
             // A bug in one tool call must not end the process or poison the service lock.
             let outcome = panic_guard::run(|| {
                 call_tool(service, name, arguments, config)
@@ -792,6 +954,11 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
         _ => return RpcReply::Response(rpc_error(id, -32601, "Method not found")),
     };
     RpcReply::Response(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn instructions(config: &HttpConfig) -> String {
+    let worktrees = config.worktrees.as_ref().map(|_| WORKTREE_INSTRUCTIONS);
+    format!("{MCP_INSTRUCTIONS}{}", worktrees.unwrap_or_default())
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -1480,7 +1647,7 @@ fn looks_like_grep_cursor(cursor: &str) -> bool {
 
 /// Graph paths plus filesystem discovery (configs with no nodes still need withGrep).
 fn tool_definitions(config: &HttpConfig) -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({"name":"atlas_search","description":"USE INSTEAD OF shell grep/rg for PHP symbols: find code entities by name, qualified name, occurrence expression or id. Text result: `# search nodes=N complete|next_cursor=C [tests=excluded]`, then one line per node: `path:line[-end]: kind name [resolution] if(condition)... key=value... | id=ID rev=N`. Ranked exact name > declarations > other > occurrence sites; pass next_cursor as cursor until complete. mode text = whole identifier (like grep -w), never inside string literals; substring = partial; symbol = exact declaration/member. Narrow with kinds (class, method, call_site, write_site, config_key...). Test code is left out unless include_tests. withGrep=true appends `# grep supplement`: source lines matching the same query that atlas did not return (comments, strings, configs, scripts); continue it with grepCursor.","inputSchema":{"type":"object","properties":{"area":{"type":["string","array"],"items":{"type":"string"},"description":"Only these areas (prefixes from .atlas/setup.yaml areas, e.g. partner, admin)"},"include_tests":{"type":"boolean","default":false,"description":"Keep code under ATLAS_TEST_PATHS (left out by default)"},"query":{"type":"string"},"kinds":{"type":"array","items":{"type":"string","pattern":"^[a-z0-9_]+$"},"minItems":1,"maxItems":20,"description":"Node kinds to keep (class, method, config_key, write_site, call_site, …). For withGrep, write_site/writes/magic_set/assignment also restrict grep to assignment-like lines."},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"cursor":{"type":"string","description":"next_cursor from the previous node page (or path:line grep cursor when withGrep)"},"mode":{"type":"string","enum":["text","substring","symbol"],"default":"text","description":"text: whole identifier (like grep -w) in names and occurrence expressions; substring: partial match in the same fields; symbol: exact declaration/member/config_key match; withGrep uses word-boundary short name"},"withGrep":{"type":"boolean","default":false,"description":"Append literal grep hits missing from atlas results (scans watched source tree, not only paths already in the graph)"},"grepCursor":{"type":"string","description":"Continue truncated withGrep: pass grep.next_cursor / grep_next_cursor from the previous response"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"atlas_context","description":"Who calls / uses an entity, or its local graph. direction in (and the default for a class): callers tree `# callers ID levels=N complete|truncated [excluded.tests=N]`, root line, then `├`/`└` lines `Caller::method L12 L30 [resolved] if(cond): expression`; depth = call levels; a class lists its members used from outside, then their callers; a Yii2 `view:…` root lists who renders it. direction both/out on a method: numbered nodes `[n] path:line: kind name ... | id=ID rev=N` and edges `[n] -kind-> [m] path:line ...` (edges omit what their source line already shows); declaration members are not listed (omitted_members; use atlas_outline). Test callers are left out unless include_tests. resolution: resolved = from code types; annotated = only via PHPDoc, verify; candidate = several targets; unresolved/external = unknown or outside the index.","inputSchema":{"type":"object","properties":{"area":{"type":["string","array"],"items":{"type":"string"},"description":"Only these areas (prefixes from .atlas/setup.yaml areas, e.g. partner, admin)"},"include_tests":{"type":"boolean","default":false,"description":"Keep code under ATLAS_TEST_PATHS (left out by default)"},"entity_id":{"type":"string"},"depth":{"type":"integer","minimum":0,"maximum":config.max_context_depth},"max_nodes":{"type":"integer","minimum":1,"maximum":config.max_context_nodes},"direction":{"type":"string","enum":["both","in","out"],"default":"both"},"detail":{"type":"string","enum":["summary","full"],"default":"summary"},"include_diagnostics":{"type":"boolean","default":false}},"required":["entity_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"atlas_outline","description":"USE INSTEAD OF shell grep/rg for PHP callers and structure (sections:[\"called_by\"] = every caller with arguments and guards). Compact structure of a class, interface, trait, method or Yii2 view as text: header `kind name path:line | id=ID`, then sections (`called_by:`, `calls:`, `members:`, `parents:`, `overridden_by:`...) with one indented line each; a requested empty section prints `<section>: none`. Interface methods list implementations under overridden_by. Class members: `L<line> <kind> <name>(<params>): <type> [magic|annotation|framework]`. calls: `L<line> <expression> -> <target> [resolution]`; called_by: `<caller> L<line>[ guards:[if(cond) return, …]]: <expression> [resolution]` (guards = up to 3 nearest early-exit checks of the caller before the call, omitted when none) (test callers left out unless include_tests, counted as `called_by (excluded.tests=N):`). For `view:…` nodes, called_by lists who `$this->render`/`renderPartial`s the template (`[renders]`); members are injected view params. sections:[\"called_by\"] for callers only.","inputSchema":{"type":"object","properties":{"area":{"type":["string","array"],"items":{"type":"string"},"description":"Only these areas (prefixes from .atlas/setup.yaml areas, e.g. partner, admin)"},"include_tests":{"type":"boolean","default":false,"description":"Keep code under ATLAS_TEST_PATHS (left out by default)"},"entity_id":{"type":"string"},"sections":{"type":"array","items":{"type":"string","enum":["owner","parents","interfaces","traits","children","implementations","overrides","overridden_by","calls","called_by","members"]},"minItems":1,"maxItems":11,"description":"Keep only these outline fields; omit for the default lean method / full class outline. Use [\"called_by\"] when listing callers."}},"required":["entity_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
@@ -1489,5 +1656,11 @@ fn tool_definitions(config: &HttpConfig) -> Vec<Value> {
         json!({"name":"atlas_correct","description":"Correct existing node or edge knowledge at agent trust level 2. Requires current revision (rev= on the node/edge line); cannot overwrite level 3 or create/delete objects. Patch contains metadata and optional edge to target. Text result: `# correction` and key=value lines.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["node","edge"]},"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"patch":{"type":"object","properties":{"metadata":{"type":"object"},"to":{"type":["string","null"]}},"additionalProperties":false},"reason":{"type":"string","minLength":1}},"required":["kind","id","expected_revision","patch","reason"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}),
         json!({"name":"atlas_docs","description":"Vector search over project Markdown. Use for a question answered by prose (README, spec). Package docs need include_vendor. Do not use it for PHP symbols, callers, writes or SQL (atlas_search, atlas_outline, atlas_grep). query is the question in natural language. path_prefix limits the folder (docs, or vendor/yiisoft with include_vendor). Text result: `# docs hits=N files=F chunks=C`, then `## path:line distance=D` and the chunk text. Cosine distance, 0 is closest; hits are nearest first. Continue with atlas_read path + around_line. `# docs disabled` means ollama.enabled is off. `chunks=0` means the index is empty. `vendor=excluded` means package markdown was left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Question to embed and compare with markdown chunks"},"path_prefix":{"type":"string","description":"Relative folder to search, e.g. docs or vendor/yiisoft"},"include_vendor":{"type":"boolean","default":false,"description":"Keep markdown under vendor/. Required when path_prefix is under vendor"},"limit":{"type":"integer","minimum":1,"maximum":20,"default":8}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
         json!({"name":"atlas_batch","description":"Run 1-10 atlas tool calls in one request (like chaining shell commands). Result: one `# index` line, then `## [n] <tool>` followed by that tool's text, or `## [n] <tool> error: ...`; a failing call does not stop the others. Prefer {\"tool\":\"atlas_outline\",\"arguments\":{\"entity_id\":\"method:A::b\"}}; flat {\"tool\":\"atlas_outline\",\"entity_id\":\"method:A::b\"} is also accepted (fields next to tool are folded into arguments).","inputSchema":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"tool":{"type":"string","enum":["atlas_search","atlas_context","atlas_outline","atlas_grep","atlas_read","atlas_docs"]},"arguments":{"type":"object"}},"required":["tool"],"additionalProperties":true}}},"required":["calls"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}),
-    ]
+    ];
+    if config.worktrees.is_some() {
+        for tool in tools.iter_mut().filter(|t| t["name"] != "atlas_correct") {
+            tool["inputSchema"]["properties"]["worktree"] = json!({"type":"string","description":"Linked git worktree to answer for: folder name, branch or an absolute path inside it. Omit for the main checkout"});
+        }
+    }
+    tools
 }

@@ -169,6 +169,8 @@ impl SourceWalk<'_> {
             ollama_enabled: false,
             ollama_model: "nomic-embed-text".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
+            max_worktree_graphs: 0,
+            host_project_root: None,
         };
         list_source_paths(&config)
     }
@@ -216,11 +218,19 @@ fn iter_source_files(
             if !canonical.starts_with(&root) || !visited.insert(canonical) {
                 continue;
             }
-            for entry in
-                fs::read_dir(&path).map_err(|error| format!("cannot read {relative}: {error}"))?
+            let entries: Vec<PathBuf> = fs::read_dir(&path)
+                .map_err(|error| format!("cannot read {relative}: {error}"))?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?;
+            // A linked worktree inside the project is another checkout of the same code.
+            if path != root
+                && entries.iter().any(|entry| entry.ends_with(".git"))
+                && crate::worktree::is_linked(&path)
             {
-                pending.push(entry.map_err(|error| error.to_string())?.path());
+                continue;
             }
+            pending.extend(entries);
         } else if metadata.is_file()
             && extensions.is_none_or(|extensions| {
                 path.extension()

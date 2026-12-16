@@ -212,7 +212,7 @@ pub fn markdown_paths(root: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
             if metadata.is_dir() {
-                if SKIP_DIRS.contains(&name.as_ref()) {
+                if SKIP_DIRS.contains(&name.as_ref()) || crate::worktree::is_linked(&path) {
                     continue;
                 }
                 pending.push(path);
