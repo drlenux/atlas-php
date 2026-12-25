@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("atlas-grep.py")
@@ -391,6 +393,153 @@ class SubmoduleNamedWorktrees(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(cwd in result.stdout, expected, result.stdout)
+
+
+class FakeAtlas:
+    """Answers MCP tool calls through `reply(tool, arguments) -> text` and remembers the arguments."""
+
+    def __init__(self, reply) -> None:
+        self.calls = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                params = request["params"]
+                fake.calls.append((params["name"], params["arguments"]))
+                try:
+                    result = {"content": [{"type": "text", "text": reply(params["name"], params["arguments"])}]}
+                except LookupError as error:
+                    result = {"isError": True, "content": [{"type": "text", "text": str(error.args[0])}]}
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def env(self) -> dict:
+        return {"ATLAS_URL": f"http://127.0.0.1:{self.server.server_port}", "ATLAS_AGENT_TOKEN": "agent"}
+
+    def worktrees(self) -> list:
+        return [arguments.get("worktree") for _, arguments in self.calls]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class SeveralCheckouts(unittest.TestCase):
+    """WORKTREE-12, WORKTREE-13: every path is searched in the checkout it belongs to."""
+
+    MAIN, TREE = "common/A.php:1:<?php function wanted() {}", ".wt/feature/common/A.php:1:<?php function wanted() {}"
+
+    def setUp(self) -> None:
+        self.project = Project()
+        self.addCleanup(self.project.close)
+        self.root = self.project.root
+        self.tree = self.root / ".wt" / "feature"
+        write = self.project.write
+        write(".git/HEAD", "ref: refs/heads/master\n")
+        write(".git/worktrees/feature/commondir", "../..\n")
+        write(".wt/feature/.git", f"gitdir: {self.root}/.git/worktrees/feature\n")
+        for folder in ("", ".wt/feature/"):
+            for name in ("common", "runtime"):  # `runtime` is excluded in setup.yaml
+                write(f"{folder}{name}/A.php", "<?php function wanted() {}\n")
+
+    def atlas(self, reply) -> FakeAtlas:
+        atlas = FakeAtlas(reply)
+        self.addCleanup(atlas.close)
+        return atlas
+
+    def run_script(self, *args: str, atlas=None, root=None, **env) -> subprocess.CompletedProcess:
+        root = root or self.root
+        env = dict(self.project.env(), **(atlas.env() if atlas else {}), **env)
+        return _bounded([sys.executable, str(root / ".atlas" / "atlas-grep.py"), *args], root, env)
+
+    def test_order_of_checkouts_does_not_matter(self):
+        for paths, expected in (
+            (("common", ".wt/feature"), [self.MAIN, self.TREE]),
+            ((".wt/feature", "common"), [self.TREE, self.MAIN]),
+            ((".wt/feature", "."), [self.TREE, "./" + self.MAIN]),
+        ):
+            with self.subTest(paths=paths):
+                result = self.run_script("-rn", "wanted", *paths)
+                self.assertEqual(result.stdout.splitlines(), expected, result.stderr)
+
+    def test_structural_search_covers_both_checkouts(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.project.link(_executable(
+            tools / "ast-grep",
+            'if [ "$1" = "--version" ]; then echo "ast-grep 0.51.3"; exit 0; fi\n'
+            'while [ "$1" != "--" ]; do shift; done; shift\n'
+            'for f; do printf \'{"file":"%s","range":{"start":{"line":0},"end":{"line":0}}}\\n\' "$f"; done\n',
+        ))
+        result = self.run_script("--ast", "wanted()", "-l", "common/A.php", ".wt/feature")
+        self.assertEqual(result.stdout.splitlines(), ["common/A.php", ".wt/feature/common/A.php"], result.stderr)
+
+    def test_a_named_checkout_of_another_repository_is_searched(self):
+        self.project.write("common/foreign/.git", "gitdir: /elsewhere/.git/worktrees/foreign\n")
+        self.project.write("common/foreign/B.php", "<?php function wanted() {}\n")
+        found = self.run_script("-rl", "wanted", "common/foreign")
+        self.assertEqual(found.stdout.splitlines(), ["common/foreign/B.php"], found.stderr)
+        found = self.run_script("-rl", "wanted", "common")
+        self.assertEqual(found.stdout.splitlines(), ["common/A.php"], found.stderr)
+
+    @staticmethod
+    def nodes(tool, arguments):
+        name = arguments.get("worktree", "main")
+        return f"# index state=completed\n# search nodes=1\ncommon/A.php:1: function wanted_{name} | id=function:wanted"
+
+    def test_nodes_come_from_the_graph_of_each_checkout(self):
+        atlas = self.atlas(self.nodes)
+        result = self.run_script("-rn", "--nodes", "wanted", "common", ".wt/feature", "common/A.php", atlas=atlas)
+        self.assertEqual(atlas.worktrees(), [None, "feature"], result.stderr)
+        nodes = result.stdout[result.stdout.index("# atlas nodes"):].splitlines()
+        self.assertEqual(nodes, [
+            "# atlas nodes worktree=main",
+            "common/A.php:1: function wanted_main | id=function:wanted",
+            "# atlas nodes worktree=feature",
+            "common/A.php:1: function wanted_feature | id=function:wanted",
+        ])
+
+    def test_one_checkout_keeps_the_plain_header(self):
+        atlas = self.atlas(self.nodes)
+        result = self.run_script("-rn", "--nodes", "wanted", ".wt/feature", atlas=atlas)
+        self.assertEqual(atlas.worktrees(), ["feature"], result.stderr)
+        self.assertIn("# atlas nodes\n", result.stdout)
+
+    def test_a_graph_that_is_not_ready_does_not_hide_the_others(self):
+        def reply(tool, arguments):
+            if arguments.get("worktree") == "feature":
+                raise LookupError("it is being prepared")
+            return self.nodes(tool, arguments)
+
+        result = self.run_script("-rn", "--nodes", "wanted", ".wt/feature", "common", atlas=self.atlas(reply))
+        self.assertIn("wanted_main", result.stdout)
+        self.assertIn("it is being prepared", result.stderr)
+        self.assertEqual(result.returncode, 0)
+
+    def test_remote_mode_asks_every_checkout(self):
+        atlas = self.atlas(lambda tool, arguments: "# grep hits=1 complete\ncommon/A.php")
+        result = self.run_script(
+            "-rn", "wanted", "common", ".wt/feature", atlas=atlas, ATLAS_GREP_REMOTE="1"
+        )
+        self.assertEqual(result.stdout.splitlines(), [self.MAIN, self.TREE], result.stderr)
+        self.assertEqual(atlas.worktrees(), [None, "feature"])
+
+    def test_a_script_installed_in_the_worktree_names_it(self):
+        shutil.copytree(self.root / ".atlas", self.tree / ".atlas")
+        atlas = self.atlas(self.nodes)
+        result = self.run_script("-rn", "--nodes", "wanted", "common", atlas=atlas, root=self.tree)
+        self.assertIn("common/A.php:1:<?php", result.stdout, result.stderr)
+        self.assertEqual(atlas.worktrees(), [str(self.tree)])
 
 
 if __name__ == "__main__":
