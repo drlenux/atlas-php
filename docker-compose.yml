@@ -34,7 +34,7 @@ services:
     stop_grace_period: 30s
 
   atlas:
-    image: ${ATLAS_IMAGE:-drlenux/memory-tools:0.3.6}
+    image: ${ATLAS_IMAGE:-drlenux/memory-tools:0.7.0}
     restart: unless-stopped
     depends_on:
       atlas-db:

@@ -3,9 +3,11 @@
 //! The script receives the tool text on stdin and must print the replacement on stdout.
 //! Env: `ATLAS_MCP_TOOL`, `ATLAS_PROJECT_ROOT`. Relative path only; timeout-bounded.
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -97,47 +99,63 @@ fn run_script(
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
 
+    // All three pipes move at once: a full one would stop the script, and Atlas with it.
+    // The threads are not joined, a process left by the script may keep a pipe open.
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("write stdin: {e}"))?;
+        let text = text.to_owned();
+        // A script may leave input unread; its exit code tells whether it succeeded.
+        thread::spawn(move || stdin.write_all(text.as_bytes()));
     }
+    let stdout = collect(child.stdout.take());
+    let stderr = collect(child.stderr.take());
 
-    let timeout = Duration::from_secs(timeout_secs);
-    let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() >= timeout => {
+            Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("timed out after {timeout_secs}s"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(e) => return Err(format!("wait: {e}")),
         }
     };
+    let received = |pipe: Receiver<io::Result<Vec<u8>>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| format!("output still open after {timeout_secs}s"))?
+            .map_err(|e| format!("read output: {e}"))
+    };
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_end(&mut stdout).map_err(|e| e.to_string())?;
-    }
-    if let Some(mut err) = child.stderr.take() {
-        err.read_to_end(&mut stderr).map_err(|e| e.to_string())?;
-    }
-    if !status.success() {
-        let err = String::from_utf8_lossy(&stderr);
-        return Err(format!(
-            "exit {}: {}",
-            status.code().unwrap_or(-1),
-            err.trim()
-        ));
-    }
+    let stdout = received(stdout)?;
+    // Before the exit code: a script cut off at the limit fails because of it.
     if stdout.len() > MAX_OUTPUT_BYTES {
         return Err(format!("stdout exceeds {MAX_OUTPUT_BYTES} bytes"));
     }
+    if !status.success() {
+        let stderr = received(stderr).unwrap_or_default();
+        return Err(format!(
+            "exit {}: {}",
+            status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
     String::from_utf8(stdout).map_err(|e| format!("stdout utf-8: {e}"))
+}
+
+/// Reads a pipe in its own thread, one byte past the limit at most.
+fn collect(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |pipe| {
+            pipe.take(MAX_OUTPUT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        });
+        let _ = done.send(read.map(|_| bytes));
+    });
+    result
 }
 
 #[cfg(test)]
@@ -185,6 +203,58 @@ mod tests {
         };
         let out = process_tool_text(&hook, "atlas_search", "keep".into());
         assert_eq!(out, "keep");
+    }
+
+    /// Runs the hook in a thread: a hang must fail the test, not stop the suite.
+    fn within(limit: Duration, body: &str, timeout_secs: u64, text: String) -> String {
+        let (root, script) = temp_script(body);
+        let hook = McpHook {
+            script: Some(script),
+            project_root: root,
+            timeout_secs,
+        };
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(process_tool_text(&hook, "atlas_search", text)));
+        result.recv_timeout(limit).expect("the hook hangs")
+    }
+
+    fn large() -> String {
+        "a line of a large response\n".repeat(40_000)
+    }
+
+    #[test]
+    fn large_response_is_transformed_completely() {
+        let out = within(
+            Duration::from_secs(20),
+            "#!/bin/bash\ntr a-z A-Z\n",
+            10,
+            large(),
+        );
+        assert!(out == large().to_uppercase(), "got {} bytes", out.len());
+    }
+
+    #[test]
+    fn script_that_ignores_a_large_input_is_stopped_in_time() {
+        let limit = Duration::from_secs(4);
+        assert!(within(limit, "#!/bin/bash\nsleep 8\n", 1, large()) == large());
+    }
+
+    #[test]
+    fn script_may_leave_input_unread() {
+        let limit = Duration::from_secs(10);
+        assert_eq!(
+            within(limit, "#!/bin/bash\necho short\n", 5, large()),
+            "short\n"
+        );
+    }
+
+    #[test]
+    fn endless_output_keeps_the_original() {
+        let limit = Duration::from_secs(15);
+        assert_eq!(
+            within(limit, "#!/bin/bash\nyes\n", 10, "keep".into()),
+            "keep"
+        );
     }
 
     #[test]

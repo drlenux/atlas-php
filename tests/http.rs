@@ -48,6 +48,7 @@ fn config() -> HttpConfig {
         ollama_url: "http://127.0.0.1:11434".into(),
         ollama_model: "nomic-embed-text".into(),
         worktrees: None,
+        updates: None,
     }
 }
 
@@ -1530,6 +1531,74 @@ async fn grep_uses_its_own_scope_and_reads_refuse_secrets_and_excluded_paths() {
     }
 }
 
+/// MCP-16
+#[cfg(unix)]
+#[tokio::test]
+async fn symbolic_links_do_not_widen_the_readable_scope() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (root, outside) = (dir.path().join("project"), dir.path().join("outside"));
+    for folder in [&root.join("app"), &root.join("private"), &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(outside.join("secret.php"), "LINK_MARKER outside\n").unwrap();
+    std::fs::write(root.join(".env"), "LINK_MARKER env\n").unwrap();
+    std::fs::write(root.join("private/keys.php"), "LINK_MARKER keys\n").unwrap();
+    std::fs::write(root.join("app/real.php"), "LINK_MARKER real\n").unwrap();
+    symlink(outside.join("secret.php"), root.join("app/file.php")).unwrap();
+    symlink(&outside, root.join("app/out")).unwrap();
+    symlink("../.env", root.join("app/env.php")).unwrap();
+    symlink("../private", root.join("app/closed")).unwrap();
+    symlink("real.php", root.join("app/alias.php")).unwrap();
+    symlink("../app", root.join("app/inner")).unwrap();
+    // The project itself may be reached through a link (macOS: /var).
+    symlink(&root, dir.path().join("link")).unwrap();
+    let mut cfg = config();
+    cfg.project_root = dir.path().join("link");
+    cfg.excludes = vec!["private".into()];
+    cfg.grep_excludes = vec!["private".into()];
+    cfg.read_excludes = vec!["private".into()];
+    let app = router(lean_service(), cfg);
+
+    for path in [
+        "app/file.php",
+        "app/out/secret.php",
+        "app/env.php",
+        "app/closed/keys.php",
+    ] {
+        let read = tool(app.clone(), "atlas_read", json!({"path": path})).await;
+        assert_eq!(read["result"]["isError"], true, "{path}: {read}");
+        let text = mcp_text(&read);
+        assert!(text.contains("outside the readable scope"), "{text}");
+    }
+    let read = tool(app.clone(), "atlas_read", json!({"path": "app/alias.php"})).await;
+    assert!(mcp_text(&read).contains("LINK_MARKER real"), "{read}");
+
+    for prefix in [
+        "app",
+        "app/inner",
+        "../outside/secret.php",
+        "app/file.php",
+        "app/out",
+        "app/out/secret.php",
+        "app/env.php",
+        "app/closed",
+        "app/closed/keys.php",
+    ] {
+        let arguments = json!({"query": "LINK_MARKER", "path_prefix": prefix});
+        let grep = mcp_text(&tool(app.clone(), "atlas_grep", arguments).await);
+        for leaked in ["outside", "env", "keys"] {
+            let hit = format!("LINK_MARKER {leaked}");
+            assert!(!grep.contains(&hit), "{prefix}: {grep}");
+        }
+        assert_eq!(
+            grep.contains("LINK_MARKER real"),
+            ["app", "app/inner"].contains(&prefix),
+            "{prefix}: {grep}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn grep_exclusions_also_apply_to_indexed_paths() {
     let dir = std::env::temp_dir().join(format!("atlas-grep-indexed-{}", std::process::id()));
@@ -1674,6 +1743,7 @@ async fn reviewer_meta_lists_areas_and_plugins() {
 struct PanickingSearch {
     inner: MemoryRepository,
     armed: Arc<AtomicBool>,
+    offline: Arc<AtomicBool>,
 }
 
 macro_rules! forward {
@@ -1702,7 +1772,6 @@ impl Repository for PanickingSearch {
         delivery(id: &str) -> DomainResult<Option<Delivery>>;
         deliveries(from: i64, to: i64) -> DomainResult<Vec<Delivery>>;
         put_delivery(delivery: &Delivery) -> DomainResult<()>;
-        meta(key: &str) -> DomainResult<Option<String>>;
         set_meta(key: &str, value: &str) -> DomainResult<()>;
         reset() -> DomainResult<()>;
     }
@@ -1713,12 +1782,49 @@ impl Repository for PanickingSearch {
         );
         self.inner.search_nodes(search)
     }
+    fn meta(&mut self, key: &str) -> DomainResult<Option<String>> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(code_atlas::domain::AtlasError::storage(
+                "simulated lost database",
+            ));
+        }
+        self.inner.meta(key)
+    }
+}
+
+/// RUNTIME-11
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the held slot is the case under test
+async fn health_reports_an_unavailable_database_and_its_return() {
+    let offline = Arc::new(AtomicBool::new(true));
+    let pool = ServicePool::one(AtlasService::new(Box::new(PanickingSearch {
+        inner: MemoryRepository::new(),
+        armed: Arc::default(),
+        offline: offline.clone(),
+    })));
+    let app = router(pool.clone(), config());
+
+    let (status, body) = send(app.clone(), "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["database"], "unavailable");
+    assert!(!body.to_string().contains("simulated"), "{body}");
+
+    offline.store(false, Ordering::SeqCst);
+    let (status, body) = send(app.clone(), "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["database"], "ok");
+
+    // Every slot is busy: a working Atlas is not reported as broken.
+    let _busy = pool.lock();
+    let (status, _) = send(app, "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 fn panicking_service(armed: Arc<AtomicBool>) -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(PanickingSearch {
         inner: MemoryRepository::new(),
         armed,
+        offline: Arc::default(),
     }));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"a", "kind":"method", "name":"pay", "qualified_name":"A::pay", "span":{"path":"a.php","start_line":2,"end_line":4}}

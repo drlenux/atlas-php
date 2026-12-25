@@ -48,18 +48,30 @@ impl ServicePool {
     pub fn lock(&self) -> MutexGuard<'_, AtlasService> {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         // Fast path: try each slot without blocking so a busy grep does not stall others.
+        if let Some(guard) = self.free_slot(start) {
+            return guard;
+        }
+        // All busy: block on the preferred slot.
+        panic_guard::lock(&self.slots[start])
+    }
+
+    /// A free slot, or `None` when every one is busy.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, AtlasService>> {
+        self.free_slot(self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len())
+    }
+
+    fn free_slot(&self, start: usize) -> Option<MutexGuard<'_, AtlasService>> {
         for offset in 0..self.slots.len() {
             let index = (start + offset) % self.slots.len();
             match self.slots[index].try_lock() {
-                Ok(guard) => return guard,
+                Ok(guard) => return Some(guard),
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return poisoned.into_inner();
+                    return Some(poisoned.into_inner());
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
         }
-        // All busy: block on the preferred slot.
-        panic_guard::lock(&self.slots[start])
+        None
     }
 }
 

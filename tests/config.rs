@@ -388,6 +388,14 @@ fn worktree_graphs_are_limited_by_the_setup_file() {
     assert!(error.contains("graphs"), "{error}");
 }
 
+/// UPDATE-03
+#[test]
+fn the_setup_file_turns_off_the_update_check() {
+    let check = |setup: &str| Config::from_map(&project_with_setup(setup)).map(|c| c.check_updates);
+    assert_eq!(check("version: 1\n"), Ok(true), "default");
+    assert_eq!(check("version: 1\nupdates: { check: false }\n"), Ok(false));
+}
+
 #[test]
 fn only_an_absolute_host_path_is_used_for_translation() {
     let host_root = |value: &str| {

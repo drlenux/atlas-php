@@ -4,10 +4,10 @@ Atlas поставляется готовым Docker-образом. Сборк�
 
 ## Публикация одной платформы
 
-Репозиторий владельца — [drlenux/memory-tools](https://hub.docker.com/repository/docker/drlenux/memory-tools/general). Для текущей версии приложения выбран тег `0.1.0`. Адрес задан, но публикация из текущей среды пока не выполнена.
+Репозиторий владельца — [drlenux/memory-tools](https://hub.docker.com/repository/docker/drlenux/memory-tools/general). Последняя опубликованная версия — `0.7.0`; её же по умолчанию используют Compose и `.env.example`. Перед сборкой новой версии замените номер в `Cargo.toml`, `Cargo.lock`, `docker-compose.build.yml` и остальных файлах установки; `python3 tests/compose_distribution.py` проверяет, что они совпадают. Тег образа должен быть равен версии в `Cargo.toml`: иначе Atlas будет предлагать обновление на самого себя.
 
 ```sh
-export ATLAS_IMAGE=drlenux/memory-tools:0.3.6
+export ATLAS_IMAGE=drlenux/memory-tools:НОВАЯ_ВЕРСИЯ
 docker login
 docker compose -f docker-compose.build.yml build atlas
 docker run --rm "$ATLAS_IMAGE" plugins
@@ -29,39 +29,27 @@ Dockerfile собирает только образ приложения (`debia
 
 Имеется в виду публикация конкретного `ATLAS_IMAGE`; дополнительных `latest` команды не создают.
 
-## Обновление образа с прогрессом индексации
+## Обновление образа
 
-Индикатор и API `/api/indexing` добавлены в исходники; их наличие в опубликованном `0.1.0` не подразумевается. Назначьте новый тег, например `0.1.0-progress`, и соберите его в каталоге Atlas:
-
-```sh
-ATLAS_IMAGE=drlenux/memory-tools:0.1.0-progress docker compose -f docker-compose.build.yml build atlas
-```
-
-Если проект-получатель использует другой Docker daemon, опубликуйте этот тег командой publisher `push atlas` с тем же `ATLAS_IMAGE` и выполните `docker compose pull atlas` у получателя. При локальном образе в том же daemon pull не нужен. Затем у получателя задайте `ATLAS_IMAGE=drlenux/memory-tools:0.1.0-progress` в `.env` и примените:
+Задайте новую версию `ATLAS_IMAGE` в `.env` проекта-получателя и примените:
 
 ```sh
+docker compose pull atlas
 docker compose up -d --no-build --force-recreate atlas
 docker compose logs -f --tail=50 atlas
 ```
 
+Если образ собран в том же Docker daemon, `pull` не нужен.
+
+Atlas сам узнаёт о новых версиях. Пока агенты им пользуются, он не чаще раза в час запрашивает список тегов в Docker Hub. Если есть более новая версия для архитектуры этого сервера, каждый ответ агенту заканчивается строкой `# update: …` с просьбой предложить обновление пользователю. Сам Atlas ничего не обновляет. Без доступа к сети он работает как обычно. Отключить проверку: `updates.check: false` в `.atlas/setup.yaml`.
+
 Существующий volume базы используется повторно. В браузере обновите страницу и подключитесь с reviewer-токеном: панель индексации расположена над вкладками. Она показывает прогресс текущего этапа и его приблизительный ETA; неопределённые этапы и потеря связи обозначаются явно. Строка `state=completed ... 100% committed` в логах появляется после успешной публикации графа.
 
-Этот пример не означает, что тег уже собран или опубликован. В среде агента Docker socket недоступен; проверенная локальная сборка Rust не заменяет сборку Linux-образа.
-
 ## Параллельная индексация
-
-Рабочие потоки добавлены в исходники Atlas. Для первой установки этой версии соберите новый образ в каталоге Atlas:
-
-```sh
-ATLAS_IMAGE=drlenux/memory-tools:0.1.0-parallel docker compose -f docker-compose.build.yml build atlas
-```
-
-Это пример нового тега, а не указание на уже опубликованный образ. Для другого Docker daemon сначала опубликуйте его через publisher `push atlas` с тем же `ATLAS_IMAGE`, затем выполните pull у получателя, как описано выше.
 
 В `.env` проекта-получателя установите:
 
 ```dotenv
-ATLAS_IMAGE=drlenux/memory-tools:0.1.0-parallel
 ATLAS_CPU_LIMIT=4
 ATLAS_INDEX_WORKERS=4
 ```
@@ -99,7 +87,7 @@ docker buildx imagetools inspect "$ATLAS_IMAGE"
 2. В окружение проекта:
 
 ```dotenv
-ATLAS_IMAGE=drlenux/memory-tools:0.3.6
+ATLAS_IMAGE=drlenux/memory-tools:0.7.0
 ATLAS_DB_IMAGE=pgvector/pgvector:pg17
 ATLAS_POSTGRES_PASSWORD=
 ATLAS_AGENT_TOKEN=
@@ -128,7 +116,7 @@ docker compose logs -f atlas
 - PostgreSQL Atlas — отдельный сервис `atlas-db`; БД приложения не используется. Пароль/`DB`/`USER` задаются через `ATLAS_POSTGRES_*` и попадают в `POSTGRES_*` у БД и `PG*` у app.
 - Volume `atlas-postgres` на `atlas-db` получает префикс Compose-проекта.
 - Лимиты CPU/RAM у app и DB раздельные (`ATLAS_MEMORY_LIMIT_MB`, `ATLAS_DB_MEMORY_LIMIT_MB`). Языки/фреймворки — в `.atlas/setup.yaml`.
-- Healthcheck app — HTTP (`code-atlas healthcheck`); у БД — `pg_isready`. Готовность графа — по логам/`/api/indexing`, не только по healthy.
+- Healthcheck app — HTTP (`code-atlas healthcheck`), без связи с БД — 503; у БД — `pg_isready`. После перезапуска БД app переподключается сам. Готовность графа — по логам/`/api/indexing`, не только по healthy.
 
 ## Обновление
 

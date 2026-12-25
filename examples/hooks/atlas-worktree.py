@@ -17,8 +17,11 @@ def in_linked_worktree(folder: Path) -> bool:
         if marker.is_dir():
             return False
         if marker.is_file():
-            target = Path(marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip())
-            if target.parent.name == "worktrees":
+            target = directory / marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+            # The Git folder of a submodule `worktrees/x` ends the same but has no `commondir`.
+            if target.parent.name == "worktrees" and (
+                not target.is_dir() or (target / "commondir").is_file()
+            ):
                 return True
     return False
 

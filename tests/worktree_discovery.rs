@@ -232,3 +232,104 @@ fn nested_worktrees_stay_out_of_the_main_index_and_submodules_stay_in() {
     let sources: Vec<_> = discover(&own).unwrap().files.into_keys().collect();
     assert_eq!(sources, ["app/a.php"]);
 }
+
+/// WORKTREE-08
+#[test]
+fn a_moved_worktree_is_an_error_until_git_knows_its_place() {
+    let (_dir, root) = project();
+    let host = Path::new("/host/project");
+    register(
+        &root,
+        &root.join(".wt/moved"),
+        "a",
+        "a",
+        "/host/project/.wt/old/.git",
+    );
+    // Another worktree around the moved one is not its owner either.
+    register(
+        &root,
+        &root.join(".wt/outer"),
+        "outer",
+        "outer",
+        "/host/project/.wt/outer/.git",
+    );
+    // Git inside a container names a record by its host path, which is not reachable.
+    let pointer = "gitdir: /host/project/.git/worktrees/a\n";
+    write(&root.join(".wt/outer/inner/.git"), pointer);
+    write(&root.join(".wt/moved/.git"), pointer);
+    let select = |given: &str| {
+        let found = worktree::list(&root, Some(host)).unwrap();
+        worktree::select(&found, given, &root, Some(host))
+    };
+
+    let inside = root.join(".wt/moved/app").display().to_string();
+    for given in [
+        "/host/project/.wt/moved",
+        "/host/project/.wt/moved/app",
+        "/host/project/.wt/outer/inner",
+        &inside,
+    ] {
+        let error = select(given).unwrap_err();
+        assert!(
+            error.contains(given) && error.contains("git worktree repair"),
+            "{error}"
+        );
+        assert!(error.contains("available: a, outer"), "{error}");
+    }
+    assert!(matches!(
+        select("/host/project/.wt/outer/app"),
+        Ok(Selection::Worktree(w)) if w.id == "outer"
+    ));
+
+    // What `git worktree repair` does.
+    write(
+        &root.join(".git/worktrees/a/gitdir"),
+        "/host/project/.wt/moved/.git\n",
+    );
+    assert!(matches!(
+        select("/host/project/.wt/moved/app"),
+        Ok(Selection::Worktree(w)) if w.id == "a"
+    ));
+}
+
+/// WORKTREE-09
+#[test]
+fn a_submodule_in_a_folder_named_worktrees_belongs_to_the_project() {
+    let (_dir, root) = project();
+    let submodule = root.join("worktrees/billing");
+    write(
+        &submodule.join(".git"),
+        "gitdir: ../../.git/modules/worktrees/billing\n",
+    );
+    let git = root.join(".git/modules/worktrees/billing");
+    write(&git.join("HEAD"), "ref: refs/heads/master\n");
+    write(&submodule.join("b.php"), "<?php function b() {}");
+    write(&submodule.join("readme.md"), "# billing");
+    // A worktree of that submodule is still another checkout.
+    let copy = root.join("copy");
+    write(&git.join("worktrees/copy/commondir"), "../..\n");
+    write(
+        &copy.join(".git"),
+        "gitdir: ../.git/modules/worktrees/billing/worktrees/copy\n",
+    );
+    write(&copy.join("b.php"), "<?php function b() {}");
+    let config = Config::from_map(&BTreeMap::from([
+        ("ATLAS_PROJECT_ROOT".into(), root.display().to_string()),
+        ("ATLAS_DATABASE_URL".into(), "dbname=test".into()),
+        ("ATLAS_AGENT_TOKEN".into(), "agent".into()),
+        ("ATLAS_REVIEW_TOKEN".into(), "reviewer".into()),
+    ]))
+    .unwrap();
+
+    let sources: Vec<_> = discover(&config).unwrap().files.into_keys().collect();
+    assert_eq!(sources, ["app/a.php", "worktrees/billing/b.php"]);
+    assert_eq!(
+        docs::markdown_paths(&root).unwrap(),
+        ["worktrees/billing/readme.md"]
+    );
+    let given = submodule.display().to_string();
+    assert!(matches!(
+        worktree::select(&[], &given, &root, None),
+        Ok(Selection::Main)
+    ));
+}

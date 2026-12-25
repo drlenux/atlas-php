@@ -107,6 +107,12 @@ impl IndexCoordinator {
         self.last_scope.as_ref()
     }
 
+    /// Makes the next build full, however many attempts it takes: after a reset or a
+    /// manual reindex the stored graph does not have to match the last publication.
+    pub fn forget_published(&mut self) {
+        self.published = None;
+    }
+
     /// Reload `path → MD5` (+ declaration surface) from the DB after a process restart.
     pub fn restore_from(&mut self, service: &mut AtlasService) -> Result<bool, String> {
         let files = service.source_files().map_err(|e| e.to_string())?;

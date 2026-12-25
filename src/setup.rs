@@ -58,6 +58,15 @@ pub struct SetupFile {
     pub ollama: OllamaSection,
     #[serde(default)]
     pub worktrees: WorktreesSection,
+    #[serde(default)]
+    pub updates: UpdatesSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesSection {
+    /// Ask Docker Hub about newer versions. Default true.
+    pub check: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

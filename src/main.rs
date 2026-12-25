@@ -9,7 +9,8 @@ use code_atlas::{
     repository::Repository,
     service::AtlasService,
     service_pool::ServicePool,
-    worktree_graphs::{BuildGate, WorktreeGraphs},
+    updates::Updates,
+    worktree_graphs::{main_build_turn, BuildGate, WorktreeGraphs},
     worktree_store::PostgresWorktreeStore,
 };
 use std::{
@@ -67,6 +68,7 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut http_config = HttpConfig::new(&config, log.clone());
+    http_config.updates = config.check_updates.then(Updates::of_this_program);
     if mode == "stdio" {
         return stdio(&mut service, &http_config);
     }
@@ -235,6 +237,8 @@ fn spawn_watcher(
         }
         let started = Instant::now();
         let mut next_docs = Instant::now();
+        // Survives failed attempts: worktree graphs are dropped once the rebuild is published.
+        let mut rebuilding = false;
         while !stop.load(Ordering::Relaxed) {
             // A panic in analysis or publication fails this pass; the watcher thread survives.
             let mut indexed_now = false;
@@ -248,20 +252,18 @@ fn spawn_watcher(
                     return Ok(());
                 }
                 // A reviewer's manual request (or a reset) runs a full rebuild.
-                let full = progress.take_reindex_request();
-                if full || changed {
-                    let _one_at_a_time = panic_guard::lock(&gate);
+                if let Some(turn) = main_build_turn(&gate, &progress, changed) {
+                    if turn.full {
+                        coordinator.forget_published();
+                        rebuilding = true;
+                    }
                     // Analysis runs outside the service lock; only publication is serialized.
-                    let prepared = if full {
-                        coordinator.prepare()?
-                    } else {
-                        coordinator.prepare_changes()?
-                    };
+                    let prepared = coordinator.prepare_changes()?;
                     let mut service = panic_guard::lock(&service);
                     let report = coordinator.publish(&mut service, prepared)?;
                     indexed_now = true;
                     drop(service);
-                    if full {
+                    if std::mem::take(&mut rebuilding) {
                         worktrees.discard_all();
                     }
                     let files = coordinator.published_files().cloned();

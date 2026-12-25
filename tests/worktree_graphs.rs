@@ -212,6 +212,28 @@ fn the_limit_keeps_graphs_in_use_and_replaces_idle_ones() {
     assert_eq!(project.store.ids(), ["two"]);
 }
 
+/// WORKTREE-14
+#[test]
+fn a_request_after_a_pause_waits_instead_of_repeating_an_old_error() {
+    let project = Project::new(1);
+    project.add("one");
+    project.add("two");
+    let idle_after = Duration::from_millis(500);
+    let graphs = project.graphs(idle_after);
+    let _ = ask(&graphs, "one");
+    graphs.step();
+    let _ = ask(&graphs, "two");
+    graphs.step();
+    let error = ask(&graphs, "two").unwrap_err();
+    assert!(error.contains("max_graphs"), "{error}");
+
+    // Nobody checks an idle worktree, so nobody knows whether the error still holds.
+    std::thread::sleep(idle_after * 2);
+    graphs.step();
+    let error = ask(&graphs, "two").unwrap_err();
+    assert!(error.contains("being prepared"), "{error}");
+}
+
 #[test]
 fn a_zero_limit_leaves_files_only() {
     let project = Project::new(0);
@@ -235,4 +257,81 @@ fn discarding_rebuilds_from_the_current_main_graph() {
     graphs.step();
     assert!(ask(&graphs, "feature").is_ok());
     assert_eq!(*project.store.copies.lock().unwrap(), 2);
+}
+
+/// WORKTREE-10
+#[test]
+fn a_graph_that_could_not_be_removed_is_silent_until_it_is() {
+    let project = Project::new(3);
+    let graphs = project.graphs(HOUR);
+    for id in ["feature", "other"] {
+        project.add(id);
+        let _ = ask(&graphs, id);
+    }
+    graphs.step();
+    let copies = || *project.store.copies.lock().unwrap();
+    assert_eq!(copies(), 2);
+
+    project.store.stuck.lock().unwrap().insert("feature".into());
+    graphs.discard_all();
+    for _ in 0..3 {
+        graphs.step();
+        let error = ask(&graphs, "feature").unwrap_err();
+        assert!(error.contains("simulated failure"), "{error}");
+        assert!(ask(&graphs, "other").is_ok());
+        assert_eq!(copies(), 3, "the other graph is copied once");
+    }
+
+    project.store.stuck.lock().unwrap().clear();
+    graphs.step();
+    assert!(ask(&graphs, "feature").is_ok());
+    assert_eq!(copies(), 4);
+}
+
+/// Three stored graphs and an Atlas started with another limit.
+fn restarted_with(max_graphs: usize) -> (Project, WorktreeGraphs) {
+    let mut project = Project::new(3);
+    let graphs = project.graphs(HOUR);
+    for id in ["one", "two", "three"] {
+        project.add(id);
+        let _ = ask(&graphs, id);
+    }
+    graphs.step();
+    assert_eq!(project.store.ids().len(), 3);
+    project.config.max_worktree_graphs = max_graphs;
+    let graphs = project.graphs(HOUR);
+    (project, graphs)
+}
+
+/// WORKTREE-11
+#[test]
+fn a_lower_limit_removes_stored_graphs_at_the_start() {
+    let (project, graphs) = restarted_with(1);
+    let _ = ask(&graphs, "two");
+    graphs.step();
+    assert_eq!(project.store.ids(), ["two"], "the requested one stays");
+    assert!(ask(&graphs, "two").is_ok());
+
+    let (project, graphs) = restarted_with(1);
+    for id in ["one", "two", "three"] {
+        let _ = ask(&graphs, id);
+    }
+    graphs.step();
+    assert_eq!(project.store.ids(), ["three"], "the last requested stays");
+}
+
+/// WORKTREE-11
+#[test]
+fn a_zero_limit_turns_off_stored_graphs_too() {
+    let (project, graphs) = restarted_with(0);
+    project.store.stuck.lock().unwrap().insert("one".into());
+    let _ = ask(&graphs, "one");
+    graphs.step();
+    assert_eq!(project.store.ids(), ["one"]);
+    assert!(ask(&graphs, "one").is_err(), "it must not answer meanwhile");
+
+    project.store.stuck.lock().unwrap().clear();
+    graphs.step();
+    assert!(project.store.ids().is_empty());
+    assert!(ask(&graphs, "one").unwrap_err().contains("max_graphs"));
 }

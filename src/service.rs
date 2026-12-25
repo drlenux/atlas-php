@@ -72,6 +72,7 @@ pub struct SupplementRequest<'a> {
 
 /// Grep hits per supplement page.
 const SUPPLEMENT_LIMIT: usize = 20;
+const OUTSIDE_SCOPE: &str = "path is outside the readable scope";
 /// Atlas matches read to decide which grep lines are already covered.
 const SUPPLEMENT_COVERAGE_LIMIT: usize = 10_000;
 
@@ -82,6 +83,11 @@ impl AtlasService {
             progress: IndexingProgress::default(),
             worktree: None,
         }
+    }
+
+    /// The storage answers; restores a lost connection.
+    pub fn storage_available(&mut self) -> bool {
+        self.repository.meta(INDEXED_AT).is_ok()
     }
 
     /// Name the linked worktree this service answers for.
@@ -194,6 +200,20 @@ impl AtlasService {
         walk: SourceWalk<'_>,
         request: GrepRequest<'_>,
     ) -> Result<GrepPage> {
+        // The walk skips links below the prefix; the prefix itself may lead through one.
+        let real = match request.path_prefix {
+            Some(prefix) => match crate::project::real_path(root, prefix) {
+                Ok(Some(real)) => Some(real),
+                Ok(None) => return Err(AtlasError::invalid(OUTSIDE_SCOPE)),
+                // Nothing there: an empty result, as for any prefix without files.
+                Err(_) => Some(prefix.to_owned()),
+            },
+            None => None,
+        };
+        let request = GrepRequest {
+            path_prefix: real.as_deref().filter(|prefix| !prefix.is_empty()),
+            ..request
+        };
         let paths = Self::grep_paths(&walk, &request)?;
         // Keep request.include_vendor: declaration_paths are for indexing, not an implicit
         // grep of vendor/ when the caller left include_vendor false.
@@ -290,17 +310,23 @@ impl AtlasService {
             };
             (rel, start, end, anchor, true)
         };
-        if crate::project::always_excluded(&rel)
-            || crate::project::matches_exclusion(&rel, request.read_excludes)
-        {
-            return Err(AtlasError::invalid("path is outside the readable scope"));
+        let readable = |path: &str| {
+            !crate::project::always_excluded(path)
+                && !crate::project::matches_exclusion(path, request.read_excludes)
+        };
+        if !readable(&rel) {
+            return Err(AtlasError::invalid(OUTSIDE_SCOPE));
         }
+        let real = crate::project::real_path(root, &rel)
+            .map_err(|error| AtlasError::invalid(error.to_string()))?
+            .filter(|real| readable(real))
+            .ok_or_else(|| AtlasError::invalid(OUTSIDE_SCOPE))?;
         let enclosing = if locate {
-            self.enclosing_at(&rel, anchor)?
+            self.enclosing_at(&real, anchor)?
         } else {
             None
         };
-        let (lines, truncated) = grep_search::read_lines(root, &rel, start, end, max_lines)
+        let (lines, truncated) = grep_search::read_lines(root, &real, start, end, max_lines)
             .map_err(AtlasError::invalid)?;
         Ok(SourceSlice {
             path: rel,

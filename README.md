@@ -85,6 +85,7 @@ index:
 | `mcp.max_context_nodes`, `mcp.max_context_depth` | `100`, `3`: верхние пределы запроса контекста. |
 | `mcp.max_request_bytes` | `1048576`: до 1 MiB на запрос. |
 | `worktrees.max_graphs` | `3`: сколько графов git worktree хранить одновременно; `0` оставляет поиск и чтение файлов. |
+| `updates.check` | `true`: раз в час узнавать в Docker Hub о новой версии, чтобы агент предложил обновление. Данные проекта не передаются. |
 | `areas` | По умолчанию пусто. Приложения по папкам, метки и фильтр `area`, контексты компонентов Yii2. |
 
 Общие исключения действуют для всех способов доступа. `index.exclude` оставляет файл доступным текстовому поиску; `grep.exclude` не убирает его из графа. Встроенно исключены `.git`, `.idea`, `.vscode`, `.agents`, `.codex`, `.claude`, `.atlas`, `node_modules`, `target`, файлы `.env` и `.env.*`. Символические ссылки не обходятся.
@@ -106,7 +107,7 @@ areas:
 
 | Переменная | Назначение |
 | --- | --- |
-| `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.3.6`. |
+| `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.7.0`. |
 | `ATLAS_DB_IMAGE` | PostgreSQL 17 с pgvector. Compose без ENV выбирает `pgvector/pgvector:pg17`. |
 | `ATLAS_POSTGRES_DB`, `ATLAS_POSTGRES_USER`, `ATLAS_POSTGRES_PASSWORD` | Настройки БД в Compose: `atlas`, `atlas`, обязательный пароль. Передаются также как `POSTGRES_*` и `PG*`. |
 | `ATLAS_HOST_PROJECT_ROOT`, `ATLAS_HOST_PORT` | Настройки Compose: каталог хоста (`.`) и порт (`8080`). Абсолютный каталог нужен для [git worktree](docs/worktrees.md). |

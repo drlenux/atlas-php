@@ -9,6 +9,7 @@ use crate::{
     project::SourceWalk,
     service::{AtlasService, SupplementRequest},
     service_pool::ServicePool,
+    updates::Updates,
     worktree::Selection,
     worktree_graphs::WorktreeGraphs,
 };
@@ -85,6 +86,8 @@ pub struct HttpConfig {
     pub ollama_model: String,
     /// Linked worktrees (`worktree` argument); `None` in stdio mode, which has no watcher.
     pub worktrees: Option<Arc<WorktreeGraphs>>,
+    /// Notice about a newer published version; `None` when the check is off.
+    pub updates: Option<Updates>,
 }
 
 impl HttpConfig {
@@ -116,6 +119,7 @@ impl HttpConfig {
             ollama_url: config.ollama_url.clone(),
             ollama_model: config.ollama_model.clone(),
             worktrees: None,
+            updates: None,
         }
     }
 }
@@ -181,17 +185,7 @@ pub fn router(service: Arc<ServicePool>, config: HttpConfig) -> Router {
             "/favicon.ico",
             get(|| async { Redirect::permanent("/assets/icon.svg") }),
         )
-        .route(
-            "/health",
-            get(|| async {
-                // `panics`: requests whose panic was contained (see panic_guard).
-                Json(json!({
-                    "status":"ok",
-                    "service":"code-atlas",
-                    "panics":panic_guard::caught()
-                }))
-            }),
-        )
+        .route("/health", get(health))
         .route(
             "/assets/explore.mjs",
             get(|| async {
@@ -227,6 +221,29 @@ pub fn router(service: Arc<ServicePool>, config: HttpConfig) -> Router {
         .layer(DefaultBodyLimit::max(state.config.max_request_bytes))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
+}
+
+/// 503 without a database. A pool that is busy as a whole is at work, not broken.
+async fn health(State(state): State<HttpState>) -> (StatusCode, Json<Value>) {
+    let probe = tokio::task::spawn_blocking(move || {
+        let Some(mut service) = state.service.try_lock() else {
+            return true;
+        };
+        panic_guard::run(|| service.storage_available()).unwrap_or(false)
+    });
+    let (code, status, database) = if probe.await.unwrap_or(false) {
+        (StatusCode::OK, "ok", "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded", "unavailable")
+    };
+    // `panics`: requests whose panic was contained (see panic_guard).
+    let body = json!({
+        "status":status,
+        "service":"code-atlas",
+        "database":database,
+        "panics":panic_guard::caught()
+    });
+    (code, Json(body))
 }
 
 /// Queues a full reindex without waiting for the service lock held by publication.
@@ -941,7 +958,7 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
                     .map(|text| finish_tool_text(config, name, text))
             });
             match outcome {
-                Ok(Ok(text)) => tool_text(text),
+                Ok(Ok(text)) => tool_text(with_update_notice(config, text)),
                 Ok(Err(ToolError::Arguments(message))) => {
                     return RpcReply::Response(rpc_error(id, -32602, &message))
                 }
@@ -958,7 +975,16 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
 
 fn instructions(config: &HttpConfig) -> String {
     let worktrees = config.worktrees.as_ref().map(|_| WORKTREE_INSTRUCTIONS);
-    format!("{MCP_INSTRUCTIONS}{}", worktrees.unwrap_or_default())
+    let text = format!("{MCP_INSTRUCTIONS}{}", worktrees.unwrap_or_default());
+    with_update_notice(config, text)
+}
+
+/// Added after `mcp.response_script`, which could drop it.
+fn with_update_notice(config: &HttpConfig, text: String) -> String {
+    match config.updates.as_ref().and_then(Updates::notice) {
+        Some(notice) => format!("{}\n{notice}", text.trim_end_matches('\n')),
+        None => text,
+    }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
