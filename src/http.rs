@@ -9,6 +9,7 @@ use crate::{
     project::SourceWalk,
     service::{AtlasService, SupplementRequest},
     service_pool::ServicePool,
+    updates::Updates,
     worktree::Selection,
     worktree_graphs::WorktreeGraphs,
 };
@@ -85,6 +86,8 @@ pub struct HttpConfig {
     pub ollama_model: String,
     /// Linked worktrees (`worktree` argument); `None` in stdio mode, which has no watcher.
     pub worktrees: Option<Arc<WorktreeGraphs>>,
+    /// Notice about a newer published version; `None` when the check is off.
+    pub updates: Option<Updates>,
 }
 
 impl HttpConfig {
@@ -116,6 +119,7 @@ impl HttpConfig {
             ollama_url: config.ollama_url.clone(),
             ollama_model: config.ollama_model.clone(),
             worktrees: None,
+            updates: None,
         }
     }
 }
@@ -954,7 +958,7 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
                     .map(|text| finish_tool_text(config, name, text))
             });
             match outcome {
-                Ok(Ok(text)) => tool_text(text),
+                Ok(Ok(text)) => tool_text(with_update_notice(config, text)),
                 Ok(Err(ToolError::Arguments(message))) => {
                     return RpcReply::Response(rpc_error(id, -32602, &message))
                 }
@@ -971,7 +975,16 @@ fn dispatch_rpc_body(service: &mut AtlasService, request: Value, config: &HttpCo
 
 fn instructions(config: &HttpConfig) -> String {
     let worktrees = config.worktrees.as_ref().map(|_| WORKTREE_INSTRUCTIONS);
-    format!("{MCP_INSTRUCTIONS}{}", worktrees.unwrap_or_default())
+    let text = format!("{MCP_INSTRUCTIONS}{}", worktrees.unwrap_or_default());
+    with_update_notice(config, text)
+}
+
+/// Added after `mcp.response_script`, which could drop it.
+fn with_update_notice(config: &HttpConfig, text: String) -> String {
+    match config.updates.as_ref().and_then(Updates::notice) {
+        Some(notice) => format!("{}\n{notice}", text.trim_end_matches('\n')),
+        None => text,
+    }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {

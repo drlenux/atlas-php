@@ -86,6 +86,7 @@ async fn native_php_to_mcp_correction_reindex_review_and_analytics() {
             ollama_model: "nomic-embed-text".into(),
 
             worktrees: None,
+            updates: None,
         },
     );
     let id = "method:App\\Shop::choose";

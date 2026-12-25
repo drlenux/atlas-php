@@ -56,6 +56,8 @@ pub struct Config {
     pub ollama_url: String,
     /// Graphs of linked worktrees kept at once; 0 leaves only their files.
     pub max_worktree_graphs: usize,
+    /// Ask the image registry about newer versions.
+    pub check_updates: bool,
     /// Deployment wiring: host path of `project_root` (`ATLAS_HOST_PROJECT_ROOT`), used to
     /// translate the paths Git and agents use. `None` outside a container.
     pub host_project_root: Option<PathBuf>,
@@ -121,6 +123,9 @@ impl Config {
                 ));
             }
             config.max_worktree_graphs = max;
+        }
+        if let Some(check) = setup.updates.check {
+            config.check_updates = check;
         }
         if setup.ollama.enabled {
             let model = match setup.ollama.model.as_deref() {
@@ -278,6 +283,7 @@ impl Config {
                 .get("ATLAS_OLLAMA_URL", "http://127.0.0.1:11434")
                 .to_owned(),
             max_worktree_graphs: 3,
+            check_updates: true,
             // Compose files use `.` for "next to this file": not a path to translate.
             host_project_root: Some(PathBuf::from(env.get("ATLAS_HOST_PROJECT_ROOT", "")))
                 .filter(|path| path.is_absolute()),

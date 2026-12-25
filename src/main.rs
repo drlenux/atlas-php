@@ -9,6 +9,7 @@ use code_atlas::{
     repository::Repository,
     service::AtlasService,
     service_pool::ServicePool,
+    updates::Updates,
     worktree_graphs::{main_build_turn, BuildGate, WorktreeGraphs},
     worktree_store::PostgresWorktreeStore,
 };
@@ -67,6 +68,7 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut http_config = HttpConfig::new(&config, log.clone());
+    http_config.updates = config.check_updates.then(Updates::of_this_program);
     if mode == "stdio" {
         return stdio(&mut service, &http_config);
     }

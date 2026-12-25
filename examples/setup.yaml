@@ -89,6 +89,11 @@ areas:
 worktrees:
   max_graphs: 3             # 0..32
 
+# Once an hour, while agents use Atlas, ask Docker Hub for a newer version. Agents then offer
+# the update to the user. Nothing about the project is sent. false: no such requests.
+updates:
+  check: true
+
 # Markdown embeddings (separate from the PHP graph). Off by default.
 # When enabled, every *.md under the project is indexed, including vendor.
 # .git, .idea, .vscode, node_modules, target and .atlas are still skipped.

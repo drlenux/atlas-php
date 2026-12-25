@@ -132,6 +132,12 @@ volumes:
                 versions = re.findall(r"memory-tools:([\d.]+\d)", (ROOT / name).read_text())
                 self.assertEqual(set(versions), {published})
 
+    def test_the_program_reports_the_version_of_its_image(self):
+        image = re.search(r"memory-tools:([\d.]+\d)",
+                          (ROOT / "docker-compose.build.yml").read_text())[1]
+        program = re.search(r'^version = "(.+)"$', (ROOT / "Cargo.toml").read_text(), re.M)[1]
+        self.assertEqual(program, image, "an older program would offer an update to itself")
+
     def test_explicit_database_overrides_are_consistent(self):
         self.env.update(ATLAS_POSTGRES_DB="atlas_custom", ATLAS_POSTGRES_USER="atlas_custom_user")
         for file in [ROOT / "docker-compose.yml", ROOT / "examples/compose.atlas.yml"]:

@@ -170,6 +170,7 @@ impl SourceWalk<'_> {
             ollama_model: "nomic-embed-text".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
             max_worktree_graphs: 0,
+            check_updates: false,
             host_project_root: None,
         };
         list_source_paths(&config)
