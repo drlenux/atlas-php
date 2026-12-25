@@ -77,6 +77,12 @@ pub fn select(
     host_root: Option<&Path>,
 ) -> Result<Selection, String> {
     let path = Path::new(given);
+    let unknown = |reason: &str| {
+        format!(
+            "unknown worktree {given}{reason}; available: {}",
+            names(worktrees)
+        )
+    };
     let found = if path.is_absolute() {
         // The deepest match: a worktree usually lies inside the main checkout.
         worktrees
@@ -91,6 +97,12 @@ pub fn select(
                 .find(|w| w.branch.as_deref() == Some(given))
         })
     };
+    let owner = found.map_or(Some(project_root), |w| w.root.as_deref());
+    if owner.is_some_and(|owner| crosses_linked(&reachable(path, project_root, host_root), owner)) {
+        return Err(unknown(
+            ": Git does not know a linked worktree at this place, run `git worktree repair` in it",
+        ));
+    }
     match found {
         Some(worktree) if worktree.root.is_none() => Err(format!(
             "worktree {}: folder {} is not available to Atlas. In a container, pass ATLAS_HOST_PROJECT_ROOT and mount a folder outside the project read-only at the same path",
@@ -101,16 +113,37 @@ pub fn select(
         None if given == MAIN || within(path, host_root) || within(path, Some(project_root)) => {
             Ok(Selection::Main)
         }
-        None => Err(format!(
-            "unknown worktree {given}; available: {}",
-            names(worktrees)
-        )),
+        None => Err(unknown("")),
     }
 }
 
-/// `dir/.git` is the pointer file of a linked worktree (a submodule points to `modules/`).
+/// `dir/.git` is the pointer file of a linked worktree, not of a submodule.
+///
+/// The name of the record's folder is not enough: a submodule `worktrees/x` is kept in
+/// `modules/worktrees/x`. Only a worktree's record has `commondir`. A record out of reach (a
+/// host path inside a container) is judged by its name; a submodule's pointer is relative.
 pub fn is_linked(dir: &Path) -> bool {
-    pointer(dir).is_some_and(|target| record_id(&target).is_some())
+    pointer(dir).is_some_and(|target| {
+        let record = dir.join(&target);
+        record_id(&target).is_some() && (!record.is_dir() || record.join("commondir").is_file())
+    })
+}
+
+/// A linked worktree lies on the way from `owner` down to `path`: another checkout.
+fn crosses_linked(path: &Path, owner: &Path) -> bool {
+    path.starts_with(owner)
+        && path
+            .ancestors()
+            .take_while(|dir| *dir != owner)
+            .any(is_linked)
+}
+
+/// A host path as this process sees it.
+fn reachable(path: &Path, project_root: &Path, host_root: Option<&Path>) -> PathBuf {
+    match host_root.and_then(|host| path.strip_prefix(host).ok()) {
+        Some(inside) => project_root.join(inside),
+        None => path.to_path_buf(),
+    }
 }
 
 fn names(worktrees: &[Worktree]) -> String {
@@ -172,10 +205,7 @@ fn locate(
         }
         _ => recorded,
     };
-    let reachable = match location.strip_prefix(host_root) {
-        Ok(inside) => project_root.join(inside),
-        Err(_) => location.clone(),
-    };
+    let reachable = reachable(&location, project_root, Some(host_root));
     (location, reachable)
 }
 

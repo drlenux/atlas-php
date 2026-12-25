@@ -108,8 +108,11 @@ def _git_pointer(directory: Path) -> Optional[Path]:
 
 
 def _is_linked(directory: Path) -> bool:
+    """A linked worktree, not a submodule: `modules/worktrees/x` has no `commondir`."""
     target = _git_pointer(directory)
-    return target is not None and target.parent.name == "worktrees"
+    if target is None or target.parent.name != "worktrees":
+        return False
+    return not target.is_dir() or (target / "commondir").is_file()
 
 
 def _worktree_of(path: Path, root: Path) -> Optional[Path]:

@@ -4,6 +4,7 @@ Run: python3 examples/atlas-grep_ast_test.py
 ast-grep cases need ATLAS_TEST_AST_GREP=<path to ast-grep> or `ast-grep` on PATH; they are
 skipped otherwise.
 """
+import json
 import os
 import shutil
 import signal
@@ -15,6 +16,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("atlas-grep.py")
+HOOK = Path(__file__).with_name("hooks") / "atlas-worktree.py"
 INSTALLER = Path(__file__).with_name("install-agent-hints.sh")
 TIMEOUT = 20  # seconds: a call that keeps starting itself must fail, not hang the suite
 AST_GREP = os.environ.get("ATLAS_TEST_AST_GREP") or shutil.which("ast-grep")
@@ -358,6 +360,37 @@ class AstSearch(unittest.TestCase):
         absolute = str(self.project.root / "common")
         result = self.project.run("--ast", "$M->save(false)", "-c", "common", "common/M.php", "./common", absolute)
         self.assertEqual(result.stdout.splitlines(), ["common/M.php:2"], result.stderr)
+
+
+class SubmoduleNamedWorktrees(unittest.TestCase):
+    """WORKTREE-09: `worktrees/<name>` may be a submodule; only a worktree record has `commondir`."""
+
+    def setUp(self) -> None:
+        self.project = Project()
+        self.addCleanup(self.project.close)
+        write = self.project.write
+        write(".git/modules/worktrees/billing/HEAD", "ref: refs/heads/master\n")
+        write("common/worktrees/billing/.git", "gitdir: ../../../.git/modules/worktrees/billing\n")
+        write("common/worktrees/billing/B.php", "<?php function billed() {}\n")
+        write(".git/worktrees/feature/commondir", "../..\n")
+        write("common/feature/.git", "gitdir: ../../.git/worktrees/feature\n")
+        write("common/feature/B.php", "<?php function billed() {}\n")
+
+    def test_grep_searches_the_submodule_and_skips_the_worktree(self):
+        result = self.project.run("-rl", "billed", "common")
+        self.assertEqual(result.stdout.splitlines(), ["common/worktrees/billing/B.php"], result.stderr)
+
+    def test_hook_names_the_worktree_only(self):
+        for folder, expected in (("common/worktrees/billing", False), ("common/feature", True)):
+            with self.subTest(folder=folder):
+                cwd = str(self.project.root / folder)
+                payload = {"cwd": cwd, "tool_name": "mcp__atlas__atlas_search", "tool_input": {"query": "x"}}
+                result = subprocess.run(
+                    [sys.executable, str(HOOK)], input=json.dumps(payload),
+                    capture_output=True, text=True, timeout=TIMEOUT,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cwd in result.stdout, expected, result.stdout)
 
 
 if __name__ == "__main__":

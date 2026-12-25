@@ -71,6 +71,7 @@ Atlas копирует граф основной папки и анализир�
 | Сообщение | Что сделать |
 | --- | --- |
 | `unknown worktree …; available: …` | Проверьте имя. Для абсолютного пути проверьте `ATLAS_HOST_PROJECT_ROOT` |
+| `… Git does not know a linked worktree at this place` | Папку переместили без Git: выполните в ней `git worktree repair` |
 | `folder … is not available to Atlas` | Задайте `ATLAS_HOST_PROJECT_ROOT`; внешнюю папку смонтируйте по пути хоста |
 | `it is being prepared (…)` | Повторите позже; пока используйте `atlas_grep` и `atlas_read` |
 | `… worktree graphs are in use (…)` | Увеличьте `worktrees.max_graphs` или дождитесь, пока один из графов не будет использоваться 10 минут |
