@@ -74,8 +74,10 @@ struct Entry {
 /// State of the single lifecycle thread.
 #[derive(Default)]
 struct Worker {
-    /// Registered ids at the last cleanup; `None` forces one.
+    /// Registered ids at the last look at the storage; `None` before the first one.
     registered: Option<BTreeSet<String>>,
+    /// Stored graphs that must not answer any more; each stays here until it is removed.
+    condemned: BTreeSet<String>,
     builders: BTreeMap<String, Builder>,
     retry_at: BTreeMap<String, Instant>,
 }
@@ -192,17 +194,18 @@ impl WorktreeGraphs {
                 return;
             }
         };
-        if self.discard.swap(false, Ordering::SeqCst) {
-            self.clean(&mut worker, &BTreeSet::new());
-            worker.registered = None;
-        }
         let ids: BTreeSet<String> = registered.iter().map(|w| w.id.clone()).collect();
-        if worker.registered.as_ref() != Some(&ids) {
-            let cleaned = self.clean(&mut worker, &ids);
-            lock(&self.entries).retain(|id, _| ids.contains(id));
-            worker.registered = cleaned.then_some(ids);
+        // Unknown contents of the storage: an outdated graph could be taken for a good one.
+        if let Err(error) = self.condemn(&mut worker, &ids) {
+            eprintln!("worktrees: {error}");
+            return;
         }
+        self.remove_condemned(&mut worker);
+        lock(&self.entries).retain(|id, _| ids.contains(id));
         for worktree in &registered {
+            if worker.condemned.contains(&worktree.id) {
+                continue;
+            }
             let Some(entry) = self.requested(&worktree.id) else {
                 continue;
             };
@@ -349,16 +352,8 @@ impl WorktreeGraphs {
             if stored.len() < max {
                 return Ok(());
             }
-            let used = |id: &String| {
-                let entry = self.requested(id)?;
-                let at = *lock(&entry.used);
-                Some((self.in_use(&entry), at))
-            };
-            let idle = stored
-                .iter()
-                .filter(|id| !used(id).is_some_and(|(in_use, _)| in_use))
-                .min_by_key(|id| used(id).map(|(_, at)| at));
-            let Some(id) = idle else {
+            let least_used = stored.iter().min_by_key(|id| self.last_use(id));
+            let Some(id) = least_used.filter(|id| !self.last_use(id).0) else {
                 return Err(format!(
                     "{max} worktree graphs are in use ({}); raise worktrees.max_graphs in .atlas/setup.yaml or wait until one is idle",
                     stored.join(", ")
@@ -369,23 +364,48 @@ impl WorktreeGraphs {
         }
     }
 
-    /// Removes the graphs of worktrees outside `keep`; `false` when some are left.
-    fn clean(&self, worker: &mut Worker, keep: &BTreeSet<String>) -> bool {
-        let stored = match self.store.stored() {
-            Ok(stored) => stored,
-            Err(error) => {
-                eprintln!("worktrees: {}", error.message);
-                return false;
-            }
-        };
-        let mut cleaned = true;
-        for id in stored.into_iter().filter(|id| !keep.contains(id)) {
+    /// Orders graphs for removal: idle before used, never requested before all others.
+    fn last_use(&self, id: &str) -> (bool, Option<Instant>) {
+        self.requested(id).map_or((false, None), |entry| {
+            (self.in_use(&entry), Some(*lock(&entry.used)))
+        })
+    }
+
+    /// Marks the stored graphs that must go: all of them after a reset, those of worktrees
+    /// outside `ids`, and those above the limit an earlier process had.
+    fn condemn(&self, worker: &mut Worker, ids: &BTreeSet<String>) -> Result<(), String> {
+        let discard = self.discard.load(Ordering::SeqCst);
+        if !discard && worker.registered.as_ref() == Some(ids) {
+            return Ok(());
+        }
+        let stored = self.store.stored().map_err(|error| error.message)?;
+        // Cleared only now: a failure above must not lose the reset.
+        let discard = self.discard.swap(false, Ordering::SeqCst);
+        let (mut kept, gone): (Vec<_>, Vec<_>) = stored
+            .into_iter()
+            .partition(|id| !discard && ids.contains(id));
+        worker.condemned.extend(gone);
+        // Within one process the limit holds: `make_room` precedes every new graph.
+        if worker.registered.is_none() {
+            kept.sort_by_key(|id| std::cmp::Reverse(self.last_use(id)));
+            let above = kept.into_iter().skip(self.config.max_worktree_graphs);
+            worker.condemned.extend(above);
+        }
+        worker.registered = Some(ids.clone());
+        Ok(())
+    }
+
+    /// Tries every condemned graph; what fails is tried again at the next step.
+    fn remove_condemned(&self, worker: &mut Worker) {
+        for id in worker.condemned.clone() {
             if let Err(error) = self.remove(worker, &id) {
                 eprintln!("worktree {id}: {error}");
-                cleaned = false;
+                if let Some(entry) = self.requested(&id) {
+                    *lock(&entry.problem) =
+                        Some(format!("its outdated graph is not removed yet: {error}"));
+                }
             }
         }
-        cleaned
     }
 
     /// Waits for running requests, closes the connections, then removes the graph.
@@ -395,7 +415,9 @@ impl WorktreeGraphs {
         }
         worker.builders.remove(id);
         worker.retry_at.remove(id);
-        self.store.remove(id).map_err(|error| error.message)
+        self.store.remove(id).map_err(|error| error.message)?;
+        worker.condemned.remove(id);
+        Ok(())
     }
 
     fn entry(&self, id: &str) -> Arc<Entry> {

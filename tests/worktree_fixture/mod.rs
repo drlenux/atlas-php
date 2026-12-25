@@ -9,7 +9,7 @@ use code_atlas::{
     worktree_graphs::{WorktreeGraphs, WorktreeStore},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -69,6 +69,8 @@ pub struct MemoryStore {
     pub main: Shared,
     pub graphs: Arc<Mutex<BTreeMap<String, Shared>>>,
     pub copies: Arc<Mutex<usize>>,
+    /// Graphs whose removal fails.
+    pub stuck: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl MemoryStore {
@@ -96,6 +98,9 @@ impl WorktreeStore for MemoryStore {
         Ok(Box::new(graph.clone()))
     }
     fn remove(&self, id: &str) -> Result<()> {
+        if self.stuck.lock().unwrap().contains(id) {
+            return Err(AtlasError::storage("simulated failure"));
+        }
         self.graphs.lock().unwrap().remove(id);
         Ok(())
     }

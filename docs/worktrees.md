@@ -56,7 +56,7 @@ Atlas копирует граф основной папки и анализир�
 - Не хватает места в пределе `worktrees.max_graphs` (по умолчанию 3, допустимо 0–32): удаляется граф, к которому дольше всего не обращались. Граф, используемый в последние 10 минут, не удаляется — новый worktree получит ошибку.
 - Выполнена ручная переиндексация или сброс: графы создаются заново при следующем обращении.
 
-`worktrees: { max_graphs: 0 }` в `.atlas/setup.yaml` отключает графы worktree; поиск и чтение файлов остаются.
+`worktrees: { max_graphs: 0 }` в `.atlas/setup.yaml` отключает графы worktree; поиск и чтение файлов остаются. После уменьшения `max_graphs` перезапустите Atlas: лишние графы удаляются при запуске, их место на диске освобождается.
 
 ## Ограничения
 
@@ -73,5 +73,6 @@ Atlas копирует граф основной папки и анализир�
 | `unknown worktree …; available: …` | Проверьте имя. Для абсолютного пути проверьте `ATLAS_HOST_PROJECT_ROOT` |
 | `… Git does not know a linked worktree at this place` | Папку переместили без Git: выполните в ней `git worktree repair` |
 | `folder … is not available to Atlas` | Задайте `ATLAS_HOST_PROJECT_ROOT`; внешнюю папку смонтируйте по пути хоста |
+| `its outdated graph is not removed yet: …` | Удаление повторяется само; если ошибка не проходит, проверьте PostgreSQL |
 | `it is being prepared (…)` | Повторите позже; пока используйте `atlas_grep` и `atlas_read` |
 | `… worktree graphs are in use (…)` | Увеличьте `worktrees.max_graphs` или дождитесь, пока один из графов не будет использоваться 10 минут |
