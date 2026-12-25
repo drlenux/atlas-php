@@ -9,7 +9,7 @@ use code_atlas::{
     repository::Repository,
     service::AtlasService,
     service_pool::ServicePool,
-    worktree_graphs::{BuildGate, WorktreeGraphs},
+    worktree_graphs::{main_build_turn, BuildGate, WorktreeGraphs},
     worktree_store::PostgresWorktreeStore,
 };
 use std::{
@@ -250,13 +250,11 @@ fn spawn_watcher(
                     return Ok(());
                 }
                 // A reviewer's manual request (or a reset) runs a full rebuild.
-                let requested = progress.take_reindex_request();
-                if requested {
-                    coordinator.forget_published();
-                    rebuilding = true;
-                }
-                if requested || changed {
-                    let _one_at_a_time = panic_guard::lock(&gate);
+                if let Some(turn) = main_build_turn(&gate, &progress, changed) {
+                    if turn.full {
+                        coordinator.forget_published();
+                        rebuilding = true;
+                    }
                     // Analysis runs outside the service lock; only publication is serialized.
                     let prepared = coordinator.prepare_changes()?;
                     let mut service = panic_guard::lock(&service);

@@ -212,6 +212,28 @@ fn the_limit_keeps_graphs_in_use_and_replaces_idle_ones() {
     assert_eq!(project.store.ids(), ["two"]);
 }
 
+/// WORKTREE-14
+#[test]
+fn a_request_after_a_pause_waits_instead_of_repeating_an_old_error() {
+    let project = Project::new(1);
+    project.add("one");
+    project.add("two");
+    let idle_after = Duration::from_millis(500);
+    let graphs = project.graphs(idle_after);
+    let _ = ask(&graphs, "one");
+    graphs.step();
+    let _ = ask(&graphs, "two");
+    graphs.step();
+    let error = ask(&graphs, "two").unwrap_err();
+    assert!(error.contains("max_graphs"), "{error}");
+
+    // Nobody checks an idle worktree, so nobody knows whether the error still holds.
+    std::thread::sleep(idle_after * 2);
+    graphs.step();
+    let error = ask(&graphs, "two").unwrap_err();
+    assert!(error.contains("being prepared"), "{error}");
+}
+
 #[test]
 fn a_zero_limit_leaves_files_only() {
     let project = Project::new(0);

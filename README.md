@@ -106,7 +106,7 @@ areas:
 
 | Переменная | Назначение |
 | --- | --- |
-| `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.3.6`. |
+| `ATLAS_IMAGE` | Образ MCP/приложения. Compose без ENV выбирает `drlenux/memory-tools:0.7.0`. |
 | `ATLAS_DB_IMAGE` | PostgreSQL 17 с pgvector. Compose без ENV выбирает `pgvector/pgvector:pg17`. |
 | `ATLAS_POSTGRES_DB`, `ATLAS_POSTGRES_USER`, `ATLAS_POSTGRES_PASSWORD` | Настройки БД в Compose: `atlas`, `atlas`, обязательный пароль. Передаются также как `POSTGRES_*` и `PG*`. |
 | `ATLAS_HOST_PROJECT_ROOT`, `ATLAS_HOST_PORT` | Настройки Compose: каталог хоста (`.`) и порт (`8080`). Абсолютный каталог нужен для [git worktree](docs/worktrees.md). |

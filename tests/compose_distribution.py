@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -114,13 +115,22 @@ volumes:
         self.env.pop("ATLAS_DB_IMAGE")
         model = self.model(ROOT / "docker-compose.yml")
         atlas = model["services"]["atlas"]
-        self.assertEqual(atlas["image"], "drlenux/memory-tools:0.3.6")
+        self.assertEqual(atlas["image"], "drlenux/memory-tools:0.7.0")
         self.assertEqual(model["services"]["atlas-db"]["image"],
                          "pgvector/pgvector:pg17")
         self.assertEqual(model["services"]["ollama"]["image"], "ollama/ollama:latest")
         self.assertEqual(model["services"]["atlas"]["environment"]["ATLAS_OLLAMA_URL"],
                          "http://ollama:11434")
         self.assertNotIn("build", atlas)
+
+    def test_every_file_names_the_same_image_version(self):
+        published = re.search(r"memory-tools:([\d.]+\d)",
+                              (ROOT / "docker-compose.build.yml").read_text())[1]
+        for name in ["docker-compose.yml", "examples/compose.atlas.yml", ".env.example",
+                     "README.md", "docs/distribution.md"]:
+            with self.subTest(name):
+                versions = re.findall(r"memory-tools:([\d.]+\d)", (ROOT / name).read_text())
+                self.assertEqual(set(versions), {published})
 
     def test_explicit_database_overrides_are_consistent(self):
         self.env.update(ATLAS_POSTGRES_DB="atlas_custom", ATLAS_POSTGRES_USER="atlas_custom_user")

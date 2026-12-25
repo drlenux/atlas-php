@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, PoisonError, RwLock,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
     },
     thread,
     time::{Duration, Instant},
@@ -39,6 +39,31 @@ pub trait WorktreeStore: Send + Sync {
 
 /// One analysis at a time in the process: two exceed the memory limit.
 pub type BuildGate = Arc<Mutex<()>>;
+
+/// The right to build the main graph; other builds wait until it is dropped.
+pub struct BuildTurn<'a> {
+    /// A full rebuild was requested, not only an update of changed files.
+    pub full: bool,
+    _gate: MutexGuard<'a, ()>,
+}
+
+/// Waits for the turn of the main graph if it has something to build.
+pub fn main_build_turn<'a>(
+    gate: &'a BuildGate,
+    progress: &IndexingProgress,
+    changed: bool,
+) -> Option<BuildTurn<'a>> {
+    if !changed && !progress.snapshot().reindex_queued {
+        return None;
+    }
+    let turn = lock(gate);
+    // Taken only now: until the build starts, the status shows the request as queued and no
+    // worktree copies the graph that is about to be replaced.
+    Some(BuildTurn {
+        full: progress.take_reindex_request(),
+        _gate: turn,
+    })
+}
 
 /// Connections that answer requests about one worktree.
 const READERS: usize = 2;
@@ -430,6 +455,10 @@ impl WorktreeGraphs {
                 problem: Mutex::new(None),
             })
         });
+        if !self.in_use(entry) {
+            // Not checked since the worktree went idle, so it may be long gone.
+            *lock(&entry.problem) = None;
+        }
         *lock(&entry.used) = Instant::now();
         entry.clone()
     }
