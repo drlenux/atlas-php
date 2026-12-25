@@ -1530,6 +1530,74 @@ async fn grep_uses_its_own_scope_and_reads_refuse_secrets_and_excluded_paths() {
     }
 }
 
+/// MCP-16
+#[cfg(unix)]
+#[tokio::test]
+async fn symbolic_links_do_not_widen_the_readable_scope() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let (root, outside) = (dir.path().join("project"), dir.path().join("outside"));
+    for folder in [&root.join("app"), &root.join("private"), &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(outside.join("secret.php"), "LINK_MARKER outside\n").unwrap();
+    std::fs::write(root.join(".env"), "LINK_MARKER env\n").unwrap();
+    std::fs::write(root.join("private/keys.php"), "LINK_MARKER keys\n").unwrap();
+    std::fs::write(root.join("app/real.php"), "LINK_MARKER real\n").unwrap();
+    symlink(outside.join("secret.php"), root.join("app/file.php")).unwrap();
+    symlink(&outside, root.join("app/out")).unwrap();
+    symlink("../.env", root.join("app/env.php")).unwrap();
+    symlink("../private", root.join("app/closed")).unwrap();
+    symlink("real.php", root.join("app/alias.php")).unwrap();
+    symlink("../app", root.join("app/inner")).unwrap();
+    // The project itself may be reached through a link (macOS: /var).
+    symlink(&root, dir.path().join("link")).unwrap();
+    let mut cfg = config();
+    cfg.project_root = dir.path().join("link");
+    cfg.excludes = vec!["private".into()];
+    cfg.grep_excludes = vec!["private".into()];
+    cfg.read_excludes = vec!["private".into()];
+    let app = router(lean_service(), cfg);
+
+    for path in [
+        "app/file.php",
+        "app/out/secret.php",
+        "app/env.php",
+        "app/closed/keys.php",
+    ] {
+        let read = tool(app.clone(), "atlas_read", json!({"path": path})).await;
+        assert_eq!(read["result"]["isError"], true, "{path}: {read}");
+        let text = mcp_text(&read);
+        assert!(text.contains("outside the readable scope"), "{text}");
+    }
+    let read = tool(app.clone(), "atlas_read", json!({"path": "app/alias.php"})).await;
+    assert!(mcp_text(&read).contains("LINK_MARKER real"), "{read}");
+
+    for prefix in [
+        "app",
+        "app/inner",
+        "../outside/secret.php",
+        "app/file.php",
+        "app/out",
+        "app/out/secret.php",
+        "app/env.php",
+        "app/closed",
+        "app/closed/keys.php",
+    ] {
+        let arguments = json!({"query": "LINK_MARKER", "path_prefix": prefix});
+        let grep = mcp_text(&tool(app.clone(), "atlas_grep", arguments).await);
+        for leaked in ["outside", "env", "keys"] {
+            let hit = format!("LINK_MARKER {leaked}");
+            assert!(!grep.contains(&hit), "{prefix}: {grep}");
+        }
+        assert_eq!(
+            grep.contains("LINK_MARKER real"),
+            ["app", "app/inner"].contains(&prefix),
+            "{prefix}: {grep}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn grep_exclusions_also_apply_to_indexed_paths() {
     let dir = std::env::temp_dir().join(format!("atlas-grep-indexed-{}", std::process::id()));

@@ -266,6 +266,17 @@ pub fn always_excluded(relative: &str) -> bool {
             .is_some_and(|name| name == ".env" || name.starts_with(".env."))
 }
 
+/// Where `relative` really is under `root`, with every symbolic link resolved; `None` when
+/// that is outside. Scope rules apply to this path: a link's own name proves nothing.
+pub fn real_path(root: &Path, relative: &str) -> std::io::Result<Option<String>> {
+    let root = root.canonicalize()?;
+    let target = root.join(relative).canonicalize()?;
+    Ok(target
+        .strip_prefix(&root)
+        .ok()
+        .map(|inside| inside.to_string_lossy().replace('\\', "/")))
+}
+
 /// `relative` falls under one of `patterns` (prefix, wildcard path or file-name pattern).
 pub fn matches_exclusion(relative: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
