@@ -235,6 +235,8 @@ fn spawn_watcher(
         }
         let started = Instant::now();
         let mut next_docs = Instant::now();
+        // Survives failed attempts: worktree graphs are dropped once the rebuild is published.
+        let mut rebuilding = false;
         while !stop.load(Ordering::Relaxed) {
             // A panic in analysis or publication fails this pass; the watcher thread survives.
             let mut indexed_now = false;
@@ -248,20 +250,20 @@ fn spawn_watcher(
                     return Ok(());
                 }
                 // A reviewer's manual request (or a reset) runs a full rebuild.
-                let full = progress.take_reindex_request();
-                if full || changed {
+                let requested = progress.take_reindex_request();
+                if requested {
+                    coordinator.forget_published();
+                    rebuilding = true;
+                }
+                if requested || changed {
                     let _one_at_a_time = panic_guard::lock(&gate);
                     // Analysis runs outside the service lock; only publication is serialized.
-                    let prepared = if full {
-                        coordinator.prepare()?
-                    } else {
-                        coordinator.prepare_changes()?
-                    };
+                    let prepared = coordinator.prepare_changes()?;
                     let mut service = panic_guard::lock(&service);
                     let report = coordinator.publish(&mut service, prepared)?;
                     indexed_now = true;
                     drop(service);
-                    if full {
+                    if std::mem::take(&mut rebuilding) {
                         worktrees.discard_all();
                     }
                     let files = coordinator.published_files().cloned();

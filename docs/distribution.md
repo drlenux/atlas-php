@@ -128,7 +128,7 @@ docker compose logs -f atlas
 - PostgreSQL Atlas — отдельный сервис `atlas-db`; БД приложения не используется. Пароль/`DB`/`USER` задаются через `ATLAS_POSTGRES_*` и попадают в `POSTGRES_*` у БД и `PG*` у app.
 - Volume `atlas-postgres` на `atlas-db` получает префикс Compose-проекта.
 - Лимиты CPU/RAM у app и DB раздельные (`ATLAS_MEMORY_LIMIT_MB`, `ATLAS_DB_MEMORY_LIMIT_MB`). Языки/фреймворки — в `.atlas/setup.yaml`.
-- Healthcheck app — HTTP (`code-atlas healthcheck`); у БД — `pg_isready`. Готовность графа — по логам/`/api/indexing`, не только по healthy.
+- Healthcheck app — HTTP (`code-atlas healthcheck`), без связи с БД — 503; у БД — `pg_isready`. После перезапуска БД app переподключается сам. Готовность графа — по логам/`/api/indexing`, не только по healthy.
 
 ## Обновление
 

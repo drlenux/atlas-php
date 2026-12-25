@@ -17,6 +17,7 @@ struct PgResult {
 extern "C" {
     fn PQconnectdb(info: *const c_char) -> *mut PgConn;
     fn PQstatus(connection: *const PgConn) -> c_int;
+    fn PQtransactionStatus(connection: *const PgConn) -> c_int;
     fn PQerrorMessage(connection: *const PgConn) -> *mut c_char;
     fn PQfinish(connection: *mut PgConn);
     fn PQexec(connection: *mut PgConn, query: *const c_char) -> *mut PgResult;
@@ -46,8 +47,45 @@ impl Drop for SqlResult {
     }
 }
 
+/// `CONNECTION_OK` and `PQTRANS_IDLE` of libpq.
+const CONNECTION_OK: c_int = 0;
+const TRANSACTION_IDLE: c_int = 0;
+
+/// One owned libpq connection.
+struct Connection(NonNull<PgConn>);
+impl Connection {
+    fn open(info: &CStr) -> Result<Self> {
+        let pointer = unsafe { PQconnectdb(info.as_ptr()) };
+        let connection = Self(
+            NonNull::new(pointer)
+                .ok_or_else(|| AtlasError::storage("PostgreSQL allocation failed"))?,
+        );
+        if !connection.is_open() {
+            return Err(AtlasError::storage(format!(
+                "PostgreSQL connection failed: {}",
+                unsafe { string(PQerrorMessage(pointer)) }
+            )));
+        }
+        Ok(connection)
+    }
+    fn is_open(&self) -> bool {
+        unsafe { PQstatus(self.0.as_ptr()) == CONNECTION_OK }
+    }
+    /// Open and outside of a transaction, as far as libpq knows.
+    fn is_idle(&self) -> bool {
+        unsafe { PQtransactionStatus(self.0.as_ptr()) == TRANSACTION_IDLE }
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        unsafe { PQfinish(self.0.as_ptr()) }
+    }
+}
+
 pub struct PostgresRepository {
-    connection: NonNull<PgConn>,
+    /// Kept to reconnect; holds credentials, never print it.
+    info: CString,
+    connection: Connection,
     transaction: bool,
     /// Set for a worktree graph, which lives outside the default schema.
     schema: Option<String>,
@@ -55,30 +93,45 @@ pub struct PostgresRepository {
 // The owned connection is moved between threads, never concurrently accessed. All API
 // operations require &mut self, and the service serializes access. libpq supports this.
 unsafe impl Send for PostgresRepository {}
-impl Drop for PostgresRepository {
-    fn drop(&mut self) {
-        unsafe { PQfinish(self.connection.as_ptr()) }
-    }
-}
 
 impl PostgresRepository {
     pub fn connect(database_url: &str) -> Result<Self> {
         let info = cstring(database_url)?;
-        let pointer = unsafe { PQconnectdb(info.as_ptr()) };
-        let connection = NonNull::new(pointer)
-            .ok_or_else(|| AtlasError::storage("PostgreSQL allocation failed"))?;
-        let repo = Self {
-            connection,
+        Ok(Self {
+            connection: Connection::open(&info)?,
+            info,
             transaction: false,
             schema: None,
-        };
-        if unsafe { PQstatus(pointer) } != 0 {
-            return Err(AtlasError::storage(format!(
-                "PostgreSQL connection failed: {}",
-                unsafe { string(PQerrorMessage(pointer)) }
-            )));
+        })
+    }
+
+    /// Runs one libpq call. A lost connection is replaced and the call repeated once, but
+    /// never inside a transaction: the server rolled it back, the rest must not be written.
+    fn send(&mut self, call: impl Fn(*mut PgConn) -> *mut PgResult) -> Result<SqlResult> {
+        if !self.connection.is_open() && !self.transaction {
+            self.reconnect()?;
         }
-        Ok(repo)
+        let repeatable = self.connection.is_idle();
+        let result = self.check_result(call(self.connection.0.as_ptr()));
+        if result.is_ok() || self.connection.is_open() || !repeatable {
+            return result;
+        }
+        self.reconnect()?;
+        self.check_result(call(self.connection.0.as_ptr()))
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        let connection = Connection::open(&self.info)?;
+        if let Some(schema) = &self.schema {
+            // Without its schema a worktree's queries would read the main graph.
+            let path = cstring(&format!(
+                "SET search_path TO {schema}, public; SELECT '{schema}'::regnamespace"
+            ))?;
+            self.check_result(unsafe { PQexec(connection.0.as_ptr(), path.as_ptr()) })?;
+        }
+        self.connection = connection;
+        eprintln!("PostgreSQL: connection restored");
+        Ok(())
     }
 
     pub fn migrate(&mut self) -> Result<()> {
@@ -131,8 +184,7 @@ impl PostgresRepository {
 
     pub(crate) fn execute_static(&mut self, sql: &str) -> Result<()> {
         let query = cstring(sql)?;
-        let pointer = unsafe { PQexec(self.connection.as_ptr(), query.as_ptr()) };
-        self.check_result(pointer)?;
+        self.send(|connection| unsafe { PQexec(connection, query.as_ptr()) })?;
         Ok(())
     }
 
@@ -155,9 +207,9 @@ impl PostgresRepository {
         let query = cstring(sql)?;
         let values: Vec<_> = params.iter().map(|p| cstring(p)).collect::<Result<_>>()?;
         let pointers: Vec<_> = values.iter().map(|s| s.as_ptr()).collect();
-        let result = self.check_result(unsafe {
+        let result = self.send(|connection| unsafe {
             PQexecParams(
-                self.connection.as_ptr(),
+                connection,
                 query.as_ptr(),
                 values.len() as c_int,
                 ptr::null(),
@@ -335,9 +387,10 @@ impl Repository for PostgresRepository {
         Ok(())
     }
     fn commit(&mut self) -> Result<()> {
-        self.execute_static("COMMIT")?;
+        // Also after a failure: the server keeps no transaction then.
+        let result = self.execute_static("COMMIT");
         self.transaction = false;
-        Ok(())
+        result
     }
     fn rollback(&mut self) -> Result<()> {
         let result = self.execute_static("ROLLBACK");

@@ -181,17 +181,7 @@ pub fn router(service: Arc<ServicePool>, config: HttpConfig) -> Router {
             "/favicon.ico",
             get(|| async { Redirect::permanent("/assets/icon.svg") }),
         )
-        .route(
-            "/health",
-            get(|| async {
-                // `panics`: requests whose panic was contained (see panic_guard).
-                Json(json!({
-                    "status":"ok",
-                    "service":"code-atlas",
-                    "panics":panic_guard::caught()
-                }))
-            }),
-        )
+        .route("/health", get(health))
         .route(
             "/assets/explore.mjs",
             get(|| async {
@@ -227,6 +217,29 @@ pub fn router(service: Arc<ServicePool>, config: HttpConfig) -> Router {
         .layer(DefaultBodyLimit::max(state.config.max_request_bytes))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
+}
+
+/// 503 without a database. A pool that is busy as a whole is at work, not broken.
+async fn health(State(state): State<HttpState>) -> (StatusCode, Json<Value>) {
+    let probe = tokio::task::spawn_blocking(move || {
+        let Some(mut service) = state.service.try_lock() else {
+            return true;
+        };
+        panic_guard::run(|| service.storage_available()).unwrap_or(false)
+    });
+    let (code, status, database) = if probe.await.unwrap_or(false) {
+        (StatusCode::OK, "ok", "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded", "unavailable")
+    };
+    // `panics`: requests whose panic was contained (see panic_guard).
+    let body = json!({
+        "status":status,
+        "service":"code-atlas",
+        "database":database,
+        "panics":panic_guard::caught()
+    });
+    (code, Json(body))
 }
 
 /// Queues a full reindex without waiting for the service lock held by publication.

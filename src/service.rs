@@ -84,6 +84,11 @@ impl AtlasService {
         }
     }
 
+    /// The storage answers; restores a lost connection.
+    pub fn storage_available(&mut self) -> bool {
+        self.repository.meta(INDEXED_AT).is_ok()
+    }
+
     /// Name the linked worktree this service answers for.
     pub fn with_worktree(mut self, id: &str) -> Self {
         self.worktree = Some(id.to_owned());

@@ -245,3 +245,26 @@ fn plugins_share_live_progress_and_errors_reach_the_service_status() {
     assert_eq!(status.completed, 1);
     assert_eq!(status.error.as_deref(), Some("observed plugin failure"));
 }
+
+/// INDEX-20
+#[test]
+fn a_failed_full_rebuild_after_a_reset_is_repeated_in_full() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.php"), "<?php function kept() {}").unwrap();
+    let mut service = AtlasService::new(Box::new(MemoryRepository::new()));
+    let mut coordinator = IndexCoordinator::new(setup(root.path()));
+    coordinator.index(&mut service).unwrap();
+
+    service.reset().unwrap();
+    coordinator.forget_published();
+    let prepared = coordinator.prepare_changes().unwrap();
+    fs::write(root.path().join("b.php"), "<?php function added() {}").unwrap();
+    coordinator
+        .publish(&mut service, prepared)
+        .expect_err("the sources changed before the commit");
+    coordinator.index_changes(&mut service).unwrap();
+
+    for name in ["kept", "added"] {
+        assert_eq!(service.search(name, 10).unwrap().len(), 1, "{name}");
+    }
+}

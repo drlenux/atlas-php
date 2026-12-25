@@ -1674,6 +1674,7 @@ async fn reviewer_meta_lists_areas_and_plugins() {
 struct PanickingSearch {
     inner: MemoryRepository,
     armed: Arc<AtomicBool>,
+    offline: Arc<AtomicBool>,
 }
 
 macro_rules! forward {
@@ -1702,7 +1703,6 @@ impl Repository for PanickingSearch {
         delivery(id: &str) -> DomainResult<Option<Delivery>>;
         deliveries(from: i64, to: i64) -> DomainResult<Vec<Delivery>>;
         put_delivery(delivery: &Delivery) -> DomainResult<()>;
-        meta(key: &str) -> DomainResult<Option<String>>;
         set_meta(key: &str, value: &str) -> DomainResult<()>;
         reset() -> DomainResult<()>;
     }
@@ -1713,12 +1713,49 @@ impl Repository for PanickingSearch {
         );
         self.inner.search_nodes(search)
     }
+    fn meta(&mut self, key: &str) -> DomainResult<Option<String>> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(code_atlas::domain::AtlasError::storage(
+                "simulated lost database",
+            ));
+        }
+        self.inner.meta(key)
+    }
+}
+
+/// RUNTIME-11
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the held slot is the case under test
+async fn health_reports_an_unavailable_database_and_its_return() {
+    let offline = Arc::new(AtomicBool::new(true));
+    let pool = ServicePool::one(AtlasService::new(Box::new(PanickingSearch {
+        inner: MemoryRepository::new(),
+        armed: Arc::default(),
+        offline: offline.clone(),
+    })));
+    let app = router(pool.clone(), config());
+
+    let (status, body) = send(app.clone(), "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["database"], "unavailable");
+    assert!(!body.to_string().contains("simulated"), "{body}");
+
+    offline.store(false, Ordering::SeqCst);
+    let (status, body) = send(app.clone(), "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["database"], "ok");
+
+    // Every slot is busy: a working Atlas is not reported as broken.
+    let _busy = pool.lock();
+    let (status, _) = send(app, "GET", "/health", "").await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 fn panicking_service(armed: Arc<AtomicBool>) -> Arc<ServicePool> {
     let mut service = AtlasService::new(Box::new(PanickingSearch {
         inner: MemoryRepository::new(),
         armed,
+        offline: Arc::default(),
     }));
     let snapshot: GraphSnapshot = serde_json::from_value(json!({"nodes":[
         {"id":"a", "kind":"method", "name":"pay", "qualified_name":"A::pay", "span":{"path":"a.php","start_line":2,"end_line":4}}

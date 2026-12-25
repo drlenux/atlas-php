@@ -41,6 +41,7 @@ Run commands from the workspace root. OpenSpec 1.13.1 was available during initi
 - `cargo test --locked --test native_runtime`: empty-PATH analysis and runtime packaging checks.
 - `cargo run --locked -- plugins`: list independently registered native language/framework plugins without DB.
 - `ATLAS_TEST_DATABASE_URL='<disposable database>' cargo test --locked --test core_postgres -- --ignored --test-threads=1`: explicit real PostgreSQL integration checks.
+- `ATLAS_TEST_DATABASE_URL='<disposable database>' cargo test --locked --test recovery_postgres -- --ignored --test-threads=1`: lost connections and failed rebuilds; closes every other connection to that database and clears its graph.
 - `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`: Rust formatting and lint.
 - `python3 tests/compose_distribution.py`: daemon-free external-project Compose contract checks (requires Docker Compose CLI and Python only for development).
 - `docker compose config --quiet`, `docker compose pull atlas`, `docker compose up -d --no-build atlas`: install a published image.
